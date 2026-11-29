@@ -72,6 +72,7 @@ const DEPT_NAME_TO_CODE = {
   others: "Others",
   "business development": "BD",
   accounts: "Accts",
+  management: "Mgmt",   // ← ADDED
   hr: "HR",
   admin: "Admin",
   it: "IT",
@@ -90,6 +91,21 @@ const normDate = (d) => {
 const getCurrentMonthStr = () => {
   const now = new Date();
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+};
+
+// Supabase returns max 1000 rows per request, so read page by page
+const fetchAllPages = async (buildQuery) => {
+  const pageSize = 1000;
+  let from = 0;
+  let all = [];
+  while (true) {
+    const { data, error } = await buildQuery().range(from, from + pageSize - 1);
+    if (error) throw error;
+    all = all.concat(data || []);
+    if (!data || data.length < pageSize) break;
+    from += pageSize;
+  }
+  return all;
 };
 
 // ─── Variance Chip ─────────────────────────────────────────────────────────────
@@ -419,14 +435,15 @@ const InternalCost = () => {
       // internal_team_cost_view is bounded server-side now — it starts from
       // the earliest invoice impact_month, not a hardcoded date. So we just
       // fetch everything the view has; no artificial date window needed here.
-      const { data: costRows, error: costErr } = await supabase
-        .from("internal_team_cost_view")
-        .select("*")
-        .order("sel_year", { ascending: false })
-        .order("sel_month", { ascending: false });
-
-      if (costErr) throw costErr;
-      setCostViewData(costRows || []);
+      const costRows = await fetchAllPages(() =>
+        supabase
+          .from("internal_team_cost_view")
+          .select("*")
+          .order("sel_year", { ascending: false })
+          .order("sel_month", { ascending: false })
+          .order("emp_code", { ascending: true })
+      );
+      setCostViewData(costRows);
 
       // Derive the real date window from what the view actually returned,
       // so the payouts / salary-due queries line up with it exactly —
@@ -450,25 +467,33 @@ const InternalCost = () => {
 
       // Fetch employee_expense_payouts for the same period
       // Include dept_code via departments_master for correct matching
-      let payoutsQuery = supabase.from("employee_expense_payouts").select(
-        `emp_code, pay_head, net_payment, payment_amount, month_of_pay, date_of_pay,
-          department_id,
-          departments_master ( dept_name, dept_code )`
-      );
-      if (fromDate) payoutsQuery = payoutsQuery.gte("date_of_pay", fromDate);
-      if (toDate) payoutsQuery = payoutsQuery.lte("date_of_pay", toDate);
-      const { data: payouts, error: payErr } = await payoutsQuery;
-
-      if (payErr) throw payErr;
-      setPayoutData(payouts || []);
+      // Match by SALARY MONTH (month_of_pay) so May payments fall in May rows.
+      const payouts = await fetchAllPages(() => {
+        let q = supabase
+          .from("employee_expense_payouts")
+          .select(
+            `emp_code, pay_head, net_payment, payment_amount, month_of_pay, date_of_pay,
+              department_id,
+              departments_master ( dept_name, dept_code )`
+          )
+          .order("id", { ascending: true });
+        if (fromDate) q = q.gte("month_of_pay", fromDate);
+        if (toDate) q = q.lte("month_of_pay", toDate);
+        return q;
+      });
+      setPayoutData(payouts);
 
       // Fetch final salary due from employee_salary_due_view
-      let salaryDueQuery = supabase
-        .from("employee_salary_due_view")
-        .select("emp_code, due_month, final_salary_due");
-      if (fromDate) salaryDueQuery = salaryDueQuery.gte("due_month", fromDate);
-      if (toDate) salaryDueQuery = salaryDueQuery.lte("due_month", toDate);
-      const { data: salaryDueRows } = await salaryDueQuery;
+      const salaryDueRows = await fetchAllPages(() => {
+        let q = supabase
+          .from("employee_salary_due_view")
+          .select("emp_code, due_month, final_salary_due")
+          .order("emp_code", { ascending: true })
+          .order("due_month", { ascending: true });
+        if (fromDate) q = q.gte("due_month", fromDate);
+        if (toDate) q = q.lte("due_month", toDate);
+        return q;
+      });
 
       // Build lookup: emp_code + month → final_salary_due (normalized date)
       const salaryDueMap = {};
@@ -573,16 +598,22 @@ const InternalCost = () => {
       }
     });
 
-    // Match payouts by month + dept (using normDept to convert dept_name → dept code)
-    payoutData.forEach((p) => {
-      const payDate = p.date_of_pay || p.month_of_pay;
-      if (!payDate) return;
-      const d = new Date(payDate);
-      const yr = d.getFullYear();
-      const mo = d.getMonth() + 1;
+    // employee code -> their own department, so a wrong department
+    // on a payout (e.g. "Common") can't misplace it
+    const empDeptByCode = {};
+    costViewData.forEach((r) => {
+      empDeptByCode[r.emp_code] = r.department;
+    });
 
-      // Convert departments_master.dept_name ("Recruitment") → internal_team code ("Rec")
-      const deptCode = normDept(p.departments_master?.dept_name || "");
+    payoutData.forEach((p) => {
+      // match by SALARY MONTH, not the date it was paid
+      const payDate = p.month_of_pay || p.date_of_pay;
+      if (!payDate) return;
+      const [yr, mo] = String(payDate).slice(0, 7).split("-").map(Number);
+
+      const deptCode =
+        empDeptByCode[p.emp_code] ||
+        normDept(p.departments_master?.dept_name || "");
       const key = `${yr}-${mo}-${deptCode}`;
       const g = grouped[key];
       if (!g) return;
@@ -1476,7 +1507,7 @@ const InternalCost = () => {
                   <ChevronLeft className="w-4 h-4" /> Back to Internal Cost
                 </button>
               </div>
-              <EmployeeSalaryDue onBack={() => setShowSalaryDuePage(false)} />
+              <EmployeeSalaryDue onBack={() => setShowSalaryDuePage(false)} /> 
             </div>
           </motion.div>
         )}

@@ -68,6 +68,18 @@ const SEGMENT_COLORS = [
 const fmtPeriod = (m, y) => `${MONTH_NAMES[m - 1]} ${y}`;
 const nextMonth = (m, y) => (m === 12 ? { m: 1, y: y + 1 } : { m: m + 1, y });
 
+// Age in completed years from date of birth
+const getAge = (dob) => {
+  if (!dob) return "—";
+  const b = new Date(dob);
+  if (isNaN(b)) return "—";
+  const t = new Date();
+  let age = t.getFullYear() - b.getFullYear();
+  const m = t.getMonth() - b.getMonth();
+  if (m < 0 || (m === 0 && t.getDate() < b.getDate())) age--;
+  return age;
+};
+
 /* ─────────────────────────────────────────────
    Excel Export
 ───────────────────────────────────────────── */
@@ -261,8 +273,13 @@ const InternalTeamDetails = () => {
 
   if (sortConfig.key) {
     filteredData = [...filteredData].sort((a, b) => {
-      const aVal = a[sortConfig.key],
+      let aVal = a[sortConfig.key],
         bVal = b[sortConfig.key];
+      if (sortConfig.key === "age") {
+        // younger = later date of birth, so flip the comparison
+        aVal = a.dob ? -new Date(a.dob).getTime() : null;
+        bVal = b.dob ? -new Date(b.dob).getTime() : null;
+      }
       if (typeof aVal === "number" && typeof bVal === "number")
         return sortConfig.direction === "asc" ? aVal - bVal : bVal - aVal;
       if (typeof aVal === "string" && typeof bVal === "string")
@@ -441,8 +458,24 @@ const InternalTeamDetails = () => {
                     </div>
                   </th>
                 ))}
-                <th className="p-3">Email</th>
-                <th className="p-3 text-center">Role</th>
+                <th
+                  className="p-3 cursor-pointer hover:bg-gray-100"
+                  onClick={() => handleSort("doj")}
+                >
+                  <div className="flex items-center justify-between">
+                    <span>Date of Joining</span>
+                    <SortIcon columnKey="doj" />
+                  </div>
+                </th>
+                <th
+                  className="p-3 text-center cursor-pointer hover:bg-gray-100"
+                  onClick={() => handleSort("age")}
+                >
+                  <div className="flex items-center justify-center gap-2">
+                    <span>Age (yrs)</span>
+                    <SortIcon columnKey="age" />
+                  </div>
+                </th>
                 <th
                   className="p-3 text-right cursor-pointer hover:bg-gray-100"
                   onClick={() => handleSort("gross_value")}
@@ -507,11 +540,11 @@ const InternalTeamDetails = () => {
                     <td className="p-3 font-medium text-gray-900">
                       {row.location || "—"}
                     </td>
-                    <td className="p-3 font-medium text-gray-900 break-all">
-                      {row.email || "—"}
+                    <td className="p-3 font-medium text-gray-900 whitespace-nowrap">
+                      {formatDate(row.doj)}
                     </td>
-                    <td className="p-3 text-center text-sm font-semibold text-gray-900">
-                      {row.role || "employee"}
+                    <td className="p-3 text-center font-semibold text-gray-900">
+                      {getAge(row.dob)}
                     </td>
                     <td className="p-3 text-right font-mono font-bold text-gray-900">
                       {formatCurrency(getGrossValue(row))}
