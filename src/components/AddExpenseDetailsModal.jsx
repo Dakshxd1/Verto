@@ -79,6 +79,15 @@ const COST_HEAD_LABELS = {
 };
 const ASSET_STOCK_STATUS = ["In Use", "In Stock", "Defective", "Disposed"];
 
+// Department → default 100% cost head. Common is shared, so no auto-fill.
+const defaultCostBreakup = (dept) => {
+  if (!dept || dept === "Common") return null;
+  const key =
+    { OS: "ops", Temp: "temp", Rec: "recruitment", Projects: "projects" }[dept] ||
+    "others";
+  return { ops: 0, temp: 0, recruitment: 0, projects: 0, others: 0, [key]: 100 };
+};
+
 const DEFAULT_FORM = {
   // Header
   expenseNature: "Internal",
@@ -522,7 +531,7 @@ const AddExpenseDetailsModal = ({
       [""],
       ["IMPORTANT:"],
       ["1.", "Bank name must match EXACTLY what is in bank_master (case-insensitive match used)"],
-      ["2.", "If cost_ops + cost_temp + cost_recruitment + cost_projects + cost_others = 0, system defaults to OS 100%"],
+      ["2.", "If all cost columns are blank, the split follows the department: OS, Temp, Rec and Projects go 100% to themselves, Common goes to OS, and every other department goes 100% to Other"],
       ["3.", "Bad rows are skipped — good rows still go through. You will see a count of skipped rows after upload"],
       ["4.", "Each uploaded row fires bank entry, software entry, cashflow projection, and audit log automatically"],
     ];
@@ -1090,7 +1099,7 @@ const AddExpenseDetailsModal = ({
                     </div>
                   </FieldRow>
 
-                  {/* Department */}
+                  {/* Department — with auto cost-split fill */}
                   <FieldRow
                     label="Department"
                     required
@@ -1099,7 +1108,20 @@ const AddExpenseDetailsModal = ({
                   >
                     <SelectField
                       value={form.department}
-                      onChange={(v) => setField("department", v)}
+                      onChange={(v) => {
+                        const split = !editData ? defaultCostBreakup(v) : null;
+                        setForm((p) => ({
+                          ...p,
+                          department: v,
+                          ...(split ? { costHeadBreakup: split } : {}),
+                        }));
+                        if (errors.department || errors.costHead)
+                          setErrors((p) => ({
+                            ...p,
+                            department: "",
+                            costHead: "",
+                          }));
+                      }}
                       options={DEPARTMENTS}
                       placeholder="Select department..."
                       error={errors.department}
