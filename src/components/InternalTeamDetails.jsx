@@ -80,6 +80,14 @@ const getAge = (dob) => {
   return age;
 };
 
+// ── Status badge styling (Active / Blacklisted / Not Active) ────────────────
+const statusBadgeClass = (s) =>
+  s === "Active"
+    ? "bg-emerald-100 text-emerald-800 font-semibold"
+    : s === "Blacklisted"
+    ? "bg-red-100 text-red-700 font-semibold"
+    : "bg-gray-100 text-gray-800 font-semibold";
+
 /* ─────────────────────────────────────────────
    Excel Export
 ───────────────────────────────────────────── */
@@ -411,6 +419,7 @@ const InternalTeamDetails = () => {
               <option value="All">All Status</option>
               <option value="Active">Active</option>
               <option value="Not Active">Not Active</option>
+              <option value="Blacklisted">Blacklisted</option>
             </select>
           </div>
           <div className="flex items-center space-x-3">
@@ -521,7 +530,11 @@ const InternalTeamDetails = () => {
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     transition={{ delay: index * 0.02 }}
-                    className="hover:bg-blue-50 transition-colors"
+                    className={`transition-colors ${
+                      row.status === "Blacklisted"
+                        ? "bg-red-50 hover:bg-red-100"
+                        : "hover:bg-blue-50"
+                    }`}
                   >
                     <td className="p-3">
                       <Badge
@@ -533,6 +546,11 @@ const InternalTeamDetails = () => {
                     </td>
                     <td className="p-3 font-semibold text-gray-900">
                       {row.name}
+                      {row.status === "Blacklisted" && (
+                        <span className="ml-2 text-[10px] bg-red-100 text-red-700 px-1.5 py-0.5 rounded-full font-bold uppercase">
+                          Blacklisted
+                        </span>
+                      )}
                     </td>
                     <td className="p-3 font-medium text-gray-900">
                       {row.designation}
@@ -729,11 +747,9 @@ const InternalTeamDetails = () => {
                           label: "Status",
                           value: (
                             <Badge
-                              className={
-                                selectedEmployee.status === "Active"
-                                  ? "bg-emerald-100 text-emerald-800 font-semibold"
-                                  : "bg-gray-100 text-gray-800 font-semibold"
-                              }
+                              className={statusBadgeClass(
+                                selectedEmployee.status
+                              )}
                             >
                               {selectedEmployee.status}
                             </Badge>

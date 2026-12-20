@@ -419,6 +419,7 @@ const Dashboard = ({
   const [maxInvoiceValue, setMaxInvoiceValue] = useState("");
   const [showCompleted, setShowCompleted] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
+  const [pageInput, setPageInput] = useState("1");
   const ITEMS_PER_PAGE = 12;
 
   // Financial year: April = month 3 (0-indexed), so FY starts April
@@ -755,6 +756,11 @@ const Dashboard = ({
     selectedFY,
   ]);
 
+  // Keep pageInput in sync with currentPage
+  React.useEffect(() => {
+    setPageInput(String(currentPage));
+  }, [currentPage]);
+
   const totalPages = Math.ceil(filteredData.length / ITEMS_PER_PAGE);
 
   const paginatedData = filteredData.slice(
@@ -870,6 +876,16 @@ const Dashboard = ({
   };
 
   const delayClass = (d) => (d > 30 ? "high" : d > 0 ? "med" : "low");
+
+  // Helper to validate and jump to a page
+  const handlePageJump = (value) => {
+    const page = Number(value);
+    if (Number.isInteger(page) && page >= 1 && page <= totalPages) {
+      setCurrentPage(page);
+    } else {
+      setPageInput(String(currentPage));
+    }
+  };
 
   return (
     <div
@@ -2152,7 +2168,7 @@ const Dashboard = ({
         )}
       </div>
 
-      {/* ── Pagination ── */}
+      {/* ── Pagination with direct page navigation ── */}
       <div
         style={{
           display: "flex",
@@ -2164,21 +2180,11 @@ const Dashboard = ({
           borderRadius: "0 0 var(--radius-xl) var(--radius-xl)",
         }}
       >
-        <div
-          style={{
-            fontSize: 13,
-            color: "#6b7280",
-          }}
-        >
+        <div style={{ fontSize: 13, color: "#6b7280" }}>
           Showing page {currentPage} of {totalPages || 1}
         </div>
 
-        <div
-          style={{
-            display: "flex",
-            gap: 8,
-          }}
-        >
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <button
             disabled={currentPage === 1}
             onClick={() => setCurrentPage((p) => Math.max(p - 1, 1))}
@@ -2186,6 +2192,32 @@ const Dashboard = ({
           >
             Previous
           </button>
+
+          <input
+            type="number"
+            min="1"
+            max={totalPages || 1}
+            value={pageInput}
+            onChange={(e) => setPageInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                handlePageJump(pageInput);
+              }
+            }}
+            onBlur={() => {
+              handlePageJump(pageInput);
+            }}
+            style={{
+              width: 60,
+              height: 32,
+              textAlign: "center",
+              border: "1px solid #d1d5db",
+              borderRadius: 8,
+              fontSize: 13,
+              fontWeight: 600,
+              outline: "none",
+            }}
+          />
 
           <button
             disabled={currentPage >= totalPages}

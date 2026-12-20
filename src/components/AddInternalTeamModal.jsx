@@ -436,7 +436,10 @@ const AddInternalTeamModal = ({
   const curStart = latest?.end_month
     ? nextMonth(latest.end_month, latest.end_year)
     : formData.doj
-    ? { m: new Date(formData.doj).getMonth() + 1, y: new Date(formData.doj).getFullYear() }
+    ? {
+        m: new Date(formData.doj).getMonth() + 1,
+        y: new Date(formData.doj).getFullYear(),
+      }
     : null;
 
   // ── Validate ──────────────────────────────────────────────────────────────────
@@ -568,7 +571,9 @@ const AddInternalTeamModal = ({
         rec: parseInt(s.cost_head_breakup.rec) || 0,
         projects: parseInt(s.cost_head_breakup.projects) || 0,
       },
-      p_client_focus: (s.client_focus || []).filter((c) => c.clientName?.trim()),
+      p_client_focus: (s.client_focus || []).filter((c) =>
+        c.clientName?.trim()
+      ),
     });
 
     if (error) {
@@ -576,9 +581,12 @@ const AddInternalTeamModal = ({
     } else {
       // main form now shows the NEW current values
       const gross =
-        (parseFloat(s.ctc) || 0) + (parseFloat(s.pf) || 0) +
-        (parseFloat(s.esi) || 0) + (parseFloat(s.bonus) || 0) +
-        (parseFloat(s.other_component) || 0) + (parseFloat(s.reimbursement) || 0);
+        (parseFloat(s.ctc) || 0) +
+        (parseFloat(s.pf) || 0) +
+        (parseFloat(s.esi) || 0) +
+        (parseFloat(s.bonus) || 0) +
+        (parseFloat(s.other_component) || 0) +
+        (parseFloat(s.reimbursement) || 0);
       setGrossManuallyEdited(false);
       setFormData((p) => ({
         ...p,
@@ -1208,6 +1216,7 @@ const AddInternalTeamModal = ({
                   >
                     <option value="Active">Active</option>
                     <option value="Not Active">Not Active</option>
+                    <option value="Blacklisted">Blacklisted</option>
                   </select>
                 </Field>
               </div>
@@ -1835,9 +1844,9 @@ const AddInternalTeamModal = ({
                               {MONTH_NAMES[row.effective_month - 1]}{" "}
                               {row.effective_year}
                               {row.end_month
-                                ? ` – ${
-                                    MONTH_NAMES[row.end_month - 1]
-                                  } ${row.end_year}`
+                                ? ` – ${MONTH_NAMES[row.end_month - 1]} ${
+                                    row.end_year
+                                  }`
                                 : ""}
                             </td>
                             <td className="px-2 py-2 text-right font-mono font-bold text-emerald-700">

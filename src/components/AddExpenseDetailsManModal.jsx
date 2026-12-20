@@ -645,7 +645,7 @@ const ConfirmModal = ({ modal, onConfirm, onCancel }) => {
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm mx-4 overflow-hidden">
         <div
           className={`px-5 py-4 flex items-center gap-3 ${
-            modal.type === "os" || modal.type === "duplicate"
+            ["os", "duplicate", "nobank"].includes(modal.type)
               ? "bg-gradient-to-r from-amber-500 to-orange-500"
               : "bg-gradient-to-r from-rose-500 to-red-600"
           }`}
@@ -655,11 +655,14 @@ const ConfirmModal = ({ modal, onConfirm, onCancel }) => {
           </div>
           <div>
             <h4 className="text-white font-bold text-sm">
-              {modal.type === "duplicate"
-                ? "Possible Duplicate Payout"
-                : modal.type === "os"
-                ? "OS Amount Exceeded"
-                : "Bank Balance Insufficient"}
+              {modal.title ||
+                (modal.type === "duplicate"
+                  ? "Possible Duplicate Payout"
+                  : modal.type === "nobank"
+                  ? "Bank Not Found"
+                  : modal.type === "os"
+                  ? "OS Amount Exceeded"
+                  : "Bank Balance Insufficient")}
             </h4>
             <p className="text-white/70 text-xs">Review before proceeding</p>
           </div>
@@ -706,7 +709,7 @@ const ConfirmModal = ({ modal, onConfirm, onCancel }) => {
           <button
             onClick={onConfirm}
             className={`flex-1 py-2.5 rounded-xl text-white text-sm font-bold transition ${
-              modal.type === "os" || modal.type === "duplicate"
+              ["os", "duplicate", "nobank"].includes(modal.type)
                 ? "bg-amber-500 hover:bg-amber-600"
                 : "bg-rose-600 hover:bg-rose-700"
             }`}
@@ -720,6 +723,8 @@ const ConfirmModal = ({ modal, onConfirm, onCancel }) => {
 };
 
 // ─── OS PAYOUT DUPLICATE DETECTION ────────────────────────────────────────────
+// A payout is treated as a possible duplicate when invoice, bank, payment date
+// and amount are all identical. (If there is no invoice, client is used instead.)
 const osDupKey = (r) =>
   [
     r.invoice_id ? `inv:${r.invoice_id}` : `cli:${r.client_id || ""}`,
@@ -730,6 +735,7 @@ const osDupKey = (r) =>
 
 // rows: [{ invoice_id, client_id, bank_id, payment_date, amount_paid }]
 // returns: { [osDupKey]: [{ payout_ref_no, entry_type, created_at }] }
+// Fails open (returns {}) on a query error — the DB trigger is the backstop.
 const findExistingOsDuplicates = async (rows) => {
   const found = {};
   try {
@@ -737,8 +743,7 @@ const findExistingOsDuplicates = async (rows) => {
     if (!dates.length) return found;
     const invIds = [...new Set(rows.map((r) => r.invoice_id).filter(Boolean))];
     const hasNoInvoice = rows.some((r) => !r.invoice_id);
-    const sel =
-      "payout_ref_no, invoice_id, client_id, bank_id, payment_date, amount_paid, entry_type, created_at";
+    const sel = "payout_ref_no, invoice_id, client_id, bank_id, payment_date, amount_paid, entry_type, created_at";
     const results = [];
 
     if (invIds.length) {
@@ -769,6 +774,74 @@ const findExistingOsDuplicates = async (rows) => {
     });
   } catch (err) {
     console.warn("OS duplicate check failed (continuing):", err.message || err);
+  }
+  return found;
+};
+
+// ─── BANK NAME MATCHING + EMPLOYEE UPLOAD DUPLICATE DETECTION ────────────────
+// Bank names are compared ignoring spaces, case and punctuation, so
+// "IDFC Bank (VGPL)2007" matches "IDFC Bank (VGPL) 2007".
+const normBank = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+// Resolve bank id from a bulk row.
+// - If the file typed a bank name, it MUST match the bank master (no silent fallback).
+// - If the file left it blank, fall back to the employee master's bank.
+const resolveBankId = (row, emp, bankMap) => {
+  const typed = normBank(row.bank_name);
+  if (typed) return bankMap[typed] || null;            // typed name must match
+  return emp?.bank_master?.id || emp?.bank_id || null; // blank → employee master bank
+};
+
+const monthKey = (v) => {
+  const m = excelDateToString(v);
+  return m ? m.slice(0, 7) + "-01" : "";
+};
+const empDupKey = (r) =>
+  [
+    String(r.emp_code || "").trim().toUpperCase(),
+    r.month_key || "",
+    String(r.pay_head || "").trim().toLowerCase(),
+    (Number(r.payment_amount) || 0).toFixed(2),
+  ].join("|");
+
+// Was a file with the same name, row count and total already uploaded?
+const findSameFileBatches = async (fileName, count, total) => {
+  try {
+    const { data, error } = await supabase
+      .from("bulk_upload_batches")
+      .select("batch_code, upload_date, employee_count, total_amount, batch_type")
+      .eq("file_name", fileName)
+      .eq("employee_count", count)
+      .eq("total_amount", total);
+    if (error) throw error;
+    return (data || []).filter((b) => b.batch_type !== "os_payout");
+  } catch (err) {
+    console.warn("Same-file check failed (continuing):", err.message || err);
+    return [];
+  }
+};
+
+// Existing payouts of the same employee + month + pay head + amount (any date, any batch)
+const findExistingEmployeeDuplicates = async (rows) => {
+  const found = {};
+  try {
+    const codes = [...new Set(rows.map((r) => String(r.emp_code || "").trim()).filter(Boolean))];
+    const months = [...new Set(rows.map((r) => r.month_key).filter(Boolean))];
+    if (!codes.length || !months.length) return found;
+    for (let i = 0; i < codes.length; i += 100) {
+      const { data, error } = await supabase
+        .from("employee_expense_payouts")
+        .select("emp_code, month_of_pay, pay_head, payment_amount, payout_ref_no, bulk_batch_code")
+        .in("emp_code", codes.slice(i, i + 100))
+        .in("month_of_pay", months);
+      if (error) throw error;
+      (data || []).forEach((e) => {
+        const k = empDupKey({ ...e, month_key: e.month_of_pay });
+        (found[k] = found[k] || []).push(e);
+      });
+    }
+  } catch (err) {
+    console.warn("Employee duplicate check failed (continuing):", err.message || err);
   }
   return found;
 };
@@ -1258,7 +1331,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       });
       const bankMap = {};
       banks.forEach((b) => {
-        bankMap[b.bank_name?.toLowerCase().trim()] = b.id;
+        bankMap[normBank(b.bank_name)] = b.id;
       });
 
       pendingMasterData.current = { empMap, entityMap, deptMap, bankMap };
@@ -1283,7 +1356,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       });
       pendingValidRows.current = validRows;
 
-      // CHANGE 3: Store file.name in bulkMismatch state
+      // Store file.name in bulkMismatch state
       if (mismatchRows.length > 0) {
         setBulkMismatch({
           matched: validRows.length,
@@ -1291,7 +1364,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           fileName: file.name,
         });
       } else {
-        // CHANGE 3: Pass file.name when calling executeUpload
         await executeUpload(
           validRows,
           pendingMasterData.current,
@@ -1306,7 +1378,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     }
   };
 
-  // CHANGE 3: Updated to pass fileName from bulkMismatch
   const handleProceedWithMatched = async () => {
     setBulkMismatch(null);
     setBulkLoading(true);
@@ -1326,7 +1397,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     setBulkLoading(false);
   };
 
-  // CHANGE 1: Updated executeUpload to generate batch and save batch columns
   const executeUpload = async (
     validRows,
     masterData,
@@ -1337,74 +1407,237 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     let added = 0;
     const failedDetails = [];
 
-    // ── Generate batch code and create batch record ──
-    const now = new Date();
-    const dd = String(now.getDate()).padStart(2, "0");
-    const mm = String(now.getMonth() + 1).padStart(2, "0");
-    const yyyy = now.getFullYear();
-    const batchCode = `BULK_${dd}${mm}${yyyy}_${Date.now()
-      .toString()
-      .slice(-4)}`;
-    const totalAmount = validRows.reduce(
-      (s, r) => s + (parseFloat(r.payment_amount) || 0),
-      0
-    );
+    // ══════════════════════════════════════════════════════════════
+    // CHECK 1 — was this same file already uploaded?
+    // ══════════════════════════════════════════════════════════════
+    {
+      const fileTotal = Number(
+        validRows.reduce((s, r) => s + (parseFloat(r.payment_amount) || 0), 0).toFixed(2)
+      );
+      const sameFile = fileName
+        ? await findSameFileBatches(fileName, validRows.length, fileTotal)
+        : [];
+      if (sameFile.length > 0) {
+        setBulkLoading(false);
+        try {
+          await new Promise((resolve, reject) => {
+            setConfirmModal({
+              type: "duplicate",
+              title: "This File Was Already Uploaded",
+              confirmLabel: "Upload Again",
+              rows: [
+                { label: "File", value: fileName, color: "text-gray-800" },
+                {
+                  label: "Rows / Total",
+                  value: `${validRows.length} / ₹${fileTotal.toLocaleString("en-IN")}`,
+                  color: "text-gray-800",
+                },
+                { divider: true },
+                ...sameFile.slice(0, 5).map((b) => ({
+                  label: b.upload_date
+                    ? new Date(b.upload_date).toLocaleString("en-IN", {
+                        day: "2-digit",
+                        month: "short",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })
+                    : "Earlier",
+                  value: b.batch_code,
+                  color: "text-rose-600",
+                  highlight: true,
+                })),
+              ],
+              note: "A batch with the same file name, row count and total amount already exists. Uploading again creates the same payouts a second time. Cancel unless you really want that.",
+              onConfirm: () => {
+                setConfirmModal(null);
+                resolve(true);
+              },
+              onCancel: () => {
+                setConfirmModal(null);
+                reject("user_cancelled");
+              },
+            });
+          });
+        } catch (e) {
+          if (e === "user_cancelled") {
+            setBulkLoading(false);
+            return;
+          }
+          throw e;
+        }
+        setBulkLoading(true);
+      }
+    }
 
-    const { data: batchRow, error: batchErr } = await supabase
-      .from("bulk_upload_batches")
-      .insert({
-        batch_code: batchCode,
-        file_name: fileName,
-        employee_count: validRows.length,
-        total_amount: totalAmount,
-        upload_date: now.toISOString(),
-      })
-      .select()
-      .single();
+    // ══════════════════════════════════════════════════════════════
+    // CHECK 2 — same employee + month + pay head + amount already paid?
+    //           (any date, any batch) and repeats inside the file
+    // ══════════════════════════════════════════════════════════════
+    {
+      const monthOf = (r) => monthKey(r.month_of_pay) || monthKey(r.date_of_pay);
+      const dbDups = await findExistingEmployeeDuplicates(
+        validRows.map((r) => ({
+          emp_code: r.emp_code,
+          month_key: monthOf(r),
+          pay_head: r.pay_head,
+          payment_amount: r.payment_amount,
+        }))
+      );
+      const seenInFile = {};
+      const keep = [];
+      const dupSkipped = [];
+      validRows.forEach((r) => {
+        const mk = monthOf(r);
+        if (!mk) {
+          keep.push(r); // no month -> cannot check
+          return;
+        }
+        const k = empDupKey({
+          emp_code: r.emp_code,
+          month_key: mk,
+          pay_head: r.pay_head,
+          payment_amount: r.payment_amount,
+        });
+        const base = {
+          emp_code: r.emp_code,
+          employee_name: r.employee_name || r._empData?.employee_name || r._empData?.name || "",
+          payment_amount: parseFloat(r.payment_amount) || 0,
+          rowNum: r._rowNum,
+        };
+        const hit = dbDups[k];
+        if (hit?.length) {
+          dupSkipped.push({
+            ...base,
+            reason: `Already paid (same month, pay head & amount): ${hit
+              .slice(0, 2)
+              .map((h) => h.payout_ref_no || h.bulk_batch_code)
+              .join(", ")}`,
+          });
+        } else if (seenInFile[k] !== undefined) {
+          dupSkipped.push({ ...base, reason: `Duplicate of row ${seenInFile[k]} in this file` });
+        } else {
+          seenInFile[k] = r._rowNum;
+          keep.push(r);
+        }
+      });
 
-    if (batchErr) {
-      alert("Failed to create batch record: " + batchErr.message);
-      return;
+      if (dupSkipped.length > 0) {
+        setBulkLoading(false);
+        try {
+          await new Promise((resolve, reject) => {
+            setConfirmModal({
+              type: "duplicate",
+              title: "Duplicate Payouts Found",
+              confirmLabel:
+                keep.length === 0 ? "OK — Nothing To Upload" : "Skip Duplicates & Continue",
+              rows: [
+                { label: "Rows in file", value: String(validRows.length), color: "text-gray-800" },
+                {
+                  label: "Duplicate rows",
+                  value: String(dupSkipped.length),
+                  color: "text-rose-600",
+                  highlight: true,
+                },
+                { divider: true },
+                ...dupSkipped.slice(0, 6).map((d) => ({
+                  label: `${d.emp_code} · ₹${Number(d.payment_amount).toLocaleString("en-IN")}`,
+                  value: d.reason.replace("Already paid (same month, pay head & amount): ", ""),
+                  color: "text-rose-600",
+                })),
+                ...(dupSkipped.length > 6
+                  ? [{ label: `+ ${dupSkipped.length - 6} more`, value: "see result", color: "text-gray-500" }]
+                  : []),
+              ],
+              note: "These rows match a payout that already exists for the same employee, month, pay head and amount, so they will be SKIPPED. The rest will be uploaded. To add a genuinely separate identical payment, enter it manually.",
+              onConfirm: () => {
+                setConfirmModal(null);
+                resolve(true);
+              },
+              onCancel: () => {
+                setConfirmModal(null);
+                reject("user_cancelled");
+              },
+            });
+          });
+        } catch (e) {
+          if (e === "user_cancelled") {
+            setBulkLoading(false);
+            return;
+          }
+          throw e;
+        }
+        setBulkLoading(true);
+        existingSkipped = [...existingSkipped, ...dupSkipped];
+        validRows = keep;
+        if (validRows.length === 0) {
+          setBulkResult({
+            added: 0,
+            skipped: existingSkipped.length,
+            failed: 0,
+            skippedDetails: existingSkipped,
+            failedDetails: [],
+          });
+          return;
+        }
+      }
+    }
+
+    // ══════════════════════════════════════════════════════════════
+    // CHECK 3 — resolve bank per row. Rows that cannot resolve a bank
+    //           are SKIPPED (never uploaded without a bank).
+    // ══════════════════════════════════════════════════════════════
+    {
+      const withBank = [];
+      const noBankSkipped = [];
+      validRows.forEach((r) => {
+        const id = resolveBankId(r, r._empData, bankMap);
+        if (id) {
+          r._bankId = id;
+          withBank.push(r);
+        } else {
+          noBankSkipped.push({
+            emp_code: r.emp_code,
+            employee_name:
+              r.employee_name ||
+              r._empData?.employee_name ||
+              r._empData?.name ||
+              "",
+            payment_amount: parseFloat(r.payment_amount) || 0,
+            rowNum: r._rowNum,
+            reason: r.bank_name
+              ? `Bank "${r.bank_name}" not found in bank master`
+              : "No bank in file and none set on employee master",
+          });
+        }
+      });
+      if (noBankSkipped.length) {
+        existingSkipped = [...existingSkipped, ...noBankSkipped];
+        validRows = withBank;
+        if (validRows.length === 0) {
+          setBulkResult({
+            added: 0,
+            skipped: existingSkipped.length,
+            failed: 0,
+            skippedDetails: existingSkipped,
+            failedDetails: [],
+          });
+          return;
+        }
+      }
     }
 
     // ══════════════════════════════════════════════════════════════
     // BANK BALANCE CHECK FOR BULK UPLOAD
     // ══════════════════════════════════════════════════════════════
-    
+
     // Build a map of bank_id → total payment amount
     const bankPaymentMap = {};
     const rowsWithoutBank = [];
-    
+
     for (const row of validRows) {
-      const emp = row._empData;
-      
-      // Try to get bankId from multiple sources
-      let bankId = null;
-      let bankSource = "";
-      
-      // 1. From Excel row.bank_name
-      if (row.bank_name) {
-        const normalizedName = String(row.bank_name).toLowerCase().trim();
-        if (bankMap[normalizedName]) {
-          bankId = bankMap[normalizedName];
-          bankSource = "excel";
-        }
-      }
-      
-      // 2. From employee_master bank relation
-      if (!bankId && emp?.bank_master?.id) {
-        bankId = emp.bank_master.id;
-        bankSource = "emp_bank_relation";
-      }
-      
-      // 3. From employee_master direct bank_id column
-      if (!bankId && emp?.bank_id) {
-        bankId = emp.bank_id;
-        bankSource = "emp_bank_id";
-      }
-      
+      const bankId = row._bankId;
       const paymentAmount = parseFloat(row.payment_amount) || 0;
-      
+
       if (bankId && paymentAmount > 0) {
         if (!bankPaymentMap[bankId]) bankPaymentMap[bankId] = 0;
         bankPaymentMap[bankId] += paymentAmount;
@@ -1473,7 +1706,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         if (totalPayment > currentBalance) {
           const shortfall = totalPayment - currentBalance;
           setBulkLoading(false);
-          
+
           try {
             await new Promise((resolve, reject) => {
               setConfirmModal({
@@ -1534,6 +1767,36 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       }
     }
 
+    // ── Generate batch code and create batch record (only after all checks pass) ──
+    const now = new Date();
+    const dd = String(now.getDate()).padStart(2, "0");
+    const mm = String(now.getMonth() + 1).padStart(2, "0");
+    const yyyy = now.getFullYear();
+    const batchCode = `BULK_${dd}${mm}${yyyy}_${Date.now()
+      .toString()
+      .slice(-4)}`;
+    const totalAmount = validRows.reduce(
+      (s, r) => s + (parseFloat(r.payment_amount) || 0),
+      0
+    );
+
+    const { data: batchRow, error: batchErr } = await supabase
+      .from("bulk_upload_batches")
+      .insert({
+        batch_code: batchCode,
+        file_name: fileName,
+        employee_count: validRows.length,
+        total_amount: totalAmount,
+        upload_date: now.toISOString(),
+      })
+      .select()
+      .single();
+
+    if (batchErr) {
+      alert("Failed to create batch record: " + batchErr.message);
+      return;
+    }
+
     for (const row of validRows) {
       try {
         const emp = row._empData;
@@ -1555,20 +1818,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           .toLowerCase()
           .trim();
         const deptId = deptMap[deptName] || null;
-        // Try to get bankId from multiple sources (same logic as bank check)
-        let bankId = null;
-        if (row.bank_name) {
-          const normalizedName = String(row.bank_name).toLowerCase().trim();
-          if (bankMap[normalizedName]) {
-            bankId = bankMap[normalizedName];
-          }
-        }
-        if (!bankId && emp?.bank_master?.id) {
-          bankId = emp.bank_master.id;
-        }
-        if (!bankId && emp?.bank_id) {
-          bankId = emp.bank_id;
-        }
+        const bankId = row._bankId;
         const paymentAmount = parseFloat(row.payment_amount) || 0;
         const incomeTax = parseFloat(row.income_tax_deducted) || 0;
         const netPay = Math.max(paymentAmount - incomeTax, 0);
@@ -1581,7 +1831,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         if (!dateOfPay)
           throw new Error("Invalid date_of_pay: " + row.date_of_pay);
 
-        // CHANGE 2: Added batch columns to payload
+        // Added batch columns to payload
         const payload = {
           emp_code: String(row.emp_code).trim(),
           employee_name:
@@ -1597,7 +1847,11 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           month_of_pay: monthOfPay,
           date_of_pay: dateOfPay,
           bank_id: bankId,
-          bank_name: row.bank_name || emp?.bank_master?.bank_name || "",
+          bank_name:
+            banks.find((b) => b.id === bankId)?.bank_name ||
+            row.bank_name ||
+            emp?.bank_master?.bank_name ||
+            "",
           remarks: row.remarks || "",
           entry_type: "bulk",
           bulk_batch_id: batchRow.id,
@@ -1771,7 +2025,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
 
       const bankMap = {};
       banks.forEach((b) => {
-        bankMap[b.bank_name?.toLowerCase().trim()] = b;
+        bankMap[normBank(b.bank_name)] = b;
       });
 
       const validRows = [];
@@ -1821,9 +2075,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           continue;
         }
 
-        const bankName = String(row.bank_name || "")
-          .toLowerCase()
-          .trim();
+        const bankName = normBank(row.bank_name);
         const bankId = bankMap[bankName]?.id || null;
 
         validRows.push({
@@ -1985,17 +2237,57 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       }
 
       // ══════════════════════════════════════════════════════════════
-      // BANK BALANCE CHECK FOR OS BULK UPLOAD
+      // WARN: rows whose bank cannot be found (no bank = no bank debit!)
       // ══════════════════════════════════════════════════════════════
-      
+      {
+        const osNoBank = validRows.filter((r) => !r._bankId);
+        if (osNoBank.length > 0) {
+          const unknownNames = [...new Set(osNoBank.map((r) => String(r.bank_name || "").trim() || "(blank)"))];
+          const noBankTotal = osNoBank.reduce((s, r) => s + (parseFloat(r.amount_paid) || 0), 0);
+          setOsBulkLoading(false);
+          try {
+            await new Promise((resolve, reject) => {
+              setConfirmModal({
+                type: "nobank",
+                confirmLabel: "Upload Without Bank",
+                rows: [
+                  { label: "Rows without a bank", value: `${osNoBank.length} of ${validRows.length}`, color: "text-rose-600", highlight: true },
+                  { label: "Amount", value: `₹${noBankTotal.toLocaleString("en-IN")}`, color: "text-rose-600" },
+                  { divider: true },
+                  ...unknownNames.slice(0, 3).map((n) => ({ label: "Not recognised", value: n, color: "text-gray-800" })),
+                ],
+                note: `These payouts would be saved WITHOUT a bank: no bank debit is created and the bank balance will not change. Cancel and correct the Bank Name column in your file. Valid banks: ${banks
+                  .map((b) => b.bank_name)
+                  .join(", ")}.`,
+                onConfirm: () => {
+                  setConfirmModal(null);
+                  resolve(true);
+                },
+                onCancel: () => {
+                  setConfirmModal(null);
+                  reject("user_cancelled");
+                },
+              });
+            });
+          } catch (e) {
+            if (e === "user_cancelled") {
+              setOsBulkLoading(false);
+              return;
+            }
+            throw e;
+          }
+          setOsBulkLoading(true);
+        }
+      }
+
       // Group total payment amount by bank_id
       const osBankPaymentMap = {};
       const osRowsWithoutBank = [];
-      
+
       for (const row of validRows) {
         const bankId = row._bankId;
         const amountPaid = parseFloat(row.amount_paid) || 0;
-        
+
         if (bankId && amountPaid > 0) {
           if (!osBankPaymentMap[bankId]) osBankPaymentMap[bankId] = 0;
           osBankPaymentMap[bankId] += amountPaid;
@@ -2064,7 +2356,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           if (totalPayment > currentBalance) {
             const shortfall = totalPayment - currentBalance;
             setOsBulkLoading(false);
-            
+
             try {
               await new Promise((resolve, reject) => {
                 setConfirmModal({
@@ -2572,7 +2864,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         ]);
       }
 
-      // ← CHANGED (Step 3): keep modal open for "No invoice" payouts so the ref can be copied
       setSaved(true);
       if (osForm.invoiceAvailable === "No") {
         setSavedRef(savedPayout.payout_ref_no); // keep modal open so the ref can be copied
@@ -2995,7 +3286,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     const withInvoice = osForm.invoiceAvailable === "Yes";
     return (
       <div className="p-6 space-y-5 overflow-y-auto max-h-[calc(90vh-140px)]">
-        {/* ← ADDED (Step 4): green ref card shown after a "No invoice" OS payout is saved */}
         {savedRef && (
           <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 flex items-center justify-between gap-3">
             <div>
@@ -3336,8 +3626,8 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                   type="text"
                   defaultValue={osForm.ledgerName}
                   onBlur={(e) => setOs("ledgerName", e.target.value)}
-                  placeholder="Auto-filled from client"
                   className="w-full border border-gray-200 bg-white text-gray-800 placeholder-gray-400 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-purple-400"
+                  placeholder="Ledger name"
                 />
               </div>
               <div>
@@ -3359,12 +3649,12 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                 type="text"
                 defaultValue={osForm.paymentDetails}
                 onBlur={(e) => setOs("paymentDetails", e.target.value)}
-                placeholder="Describe this OS payout..."
                 className={`w-full border rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-purple-400 text-gray-800 placeholder-gray-400 ${
                   errors.paymentDetails
                     ? "border-red-400 bg-red-50"
                     : "border-gray-200 bg-white"
                 }`}
+                placeholder="Description of payout..."
               />
               {errors.paymentDetails && (
                 <p className="text-xs text-red-500 mt-1">
@@ -3372,7 +3662,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                 </p>
               )}
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-3 gap-3">
               <div>
                 <FieldLabel>Payout Month *</FieldLabel>
                 <input
@@ -3407,8 +3697,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                   className="w-full border border-gray-200 bg-white text-gray-800 placeholder-gray-400 rounded-lg px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-purple-400"
                 />
               </div>
-            </div>
-            <div className="grid grid-cols-3 gap-3">
               <div>
                 <FieldLabel>Amount Paid *</FieldLabel>
                 <div className="relative">
@@ -3439,6 +3727,8 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                   </p>
                 )}
               </div>
+            </div>
+            <div className="grid grid-cols-3 gap-3">
               <div>
                 <FieldLabel>Income Tax Deducted</FieldLabel>
                 <div className="relative">
@@ -3478,21 +3768,21 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                   </p>
                 )}
               </div>
+              <div>
+                <FieldLabel>Bank *</FieldLabel>
+                <Select
+                  value={osForm.osBankId}
+                  onChange={(v) => setOs("osBankId", v)}
+                  options={banks.map((b) => ({
+                    value: b.id,
+                    label: `${b.bank_name} — ${b.account_number}`,
+                  }))}
+                  placeholder="Select bank"
+                  error={errors.osBankId}
+                />
+              </div>
             </div>
-            <div>
-              <FieldLabel>Bank *</FieldLabel>
-              <Select
-                value={osForm.osBankId}
-                onChange={(v) => setOs("osBankId", v)}
-                options={banks.map((b) => ({
-                  value: b.id,
-                  label: `${b.bank_name} — ${b.account_number}`,
-                }))}
-                placeholder="Select bank"
-                error={errors.osBankId}
-              />
-            </div>
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 pt-1">
               <label className="text-sm font-semibold text-gray-700">
                 Billable to Client?
               </label>
@@ -3514,7 +3804,9 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                   osForm.osIsBillable ? "text-emerald-600" : "text-gray-500"
                 }`}
               >
-                {osForm.osIsBillable ? "Billable ✓" : "Non-Billable"}
+                {osForm.osIsBillable
+                  ? "Billable ✓ — will update invoice outstanding"
+                  : "Non-Billable"}
               </span>
             </div>
           </div>
@@ -3527,46 +3819,44 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           >
             ← Back
           </button>
-          {withInvoice && (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={downloadOsTemplate}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 text-xs font-semibold hover:bg-blue-100 transition"
-              >
-                <Download size={13} />
-                Template
-              </button>
-              <label
-                className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold cursor-pointer transition ${
-                  osBulkLoading
-                    ? "bg-gray-200 text-gray-500 cursor-not-allowed"
-                    : "bg-emerald-600 hover:bg-emerald-700 text-white"
-                }`}
-              >
-                {osBulkLoading ? (
-                  <>
-                    <Loader2 size={13} className="animate-spin" /> Processing…
-                  </>
-                ) : (
-                  <>
-                    <Upload size={13} /> Upload OS Excel
-                  </>
-                )}
-                <input
-                  ref={osExcelFileRef}
-                  type="file"
-                  accept=".xlsx,.xls"
-                  onChange={handleOsExcelFileSelected}
-                  disabled={osBulkLoading}
-                  className="hidden"
-                />
-              </label>
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={downloadOsTemplate}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-purple-200 bg-purple-50 text-purple-700 text-xs font-semibold hover:bg-purple-100 transition"
+            >
+              <Download size={13} />
+              Template
+            </button>
+            <label
+              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold cursor-pointer transition ${
+                osBulkLoading
+                  ? "bg-gray-200 text-gray-500 cursor-not-allowed"
+                  : "bg-emerald-600 hover:bg-emerald-700 text-white"
+              }`}
+            >
+              {osBulkLoading ? (
+                <>
+                  <Loader2 size={13} className="animate-spin" /> Processing…
+                </>
+              ) : (
+                <>
+                  <Upload size={13} /> Upload Excel
+                </>
+              )}
+              <input
+                ref={osExcelFileRef}
+                type="file"
+                accept=".xlsx,.xls"
+                onChange={handleOsExcelFileSelected}
+                disabled={osBulkLoading}
+                className="hidden"
+              />
+            </label>
+          </div>
           <button
             onClick={saveOS}
-            disabled={loading || saved || isIntern}
+            disabled={loading || saved}
             className={`px-6 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2 min-w-[160px] justify-center transition ${
               saved
                 ? "bg-emerald-500 text-white"
@@ -3592,173 +3882,86 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     );
   })();
 
-  // ─── MODAL WRAPPER ─────────────────────────────────────────────────────────
-  const hc = {
-    null: {
-      title: "Add Expense / Payout",
-      gradient: "from-indigo-600 to-purple-700",
-    },
-    internal: {
-      title: "Internal Employee Expense",
-      gradient: "from-blue-600 to-indigo-700",
-    },
-    os: {
-      title: "3rd Party / OS Payout",
-      gradient: "from-purple-600 to-pink-700",
-    },
-  }[selectedOption] || {
-    title: "Add Expense / Payout",
-    gradient: "from-indigo-600 to-purple-700",
-  };
-
-  return ReactDOM.createPortal(
+  return (
     <>
-      <ConfirmModal
-        modal={confirmModal}
-        onConfirm={confirmModal?.onConfirm}
-        onCancel={confirmModal?.onCancel}
-      />
+      <div className="fixed inset-0 z-[99999] flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div
+          className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl mx-4 flex flex-col overflow-hidden"
+          style={{ maxHeight: "92vh" }}
+        >
+          <div className="bg-gradient-to-r from-indigo-600 to-purple-600 px-6 py-4 flex items-center justify-between flex-shrink-0">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center">
+                <DollarSign className="w-5 h-5 text-white" />
+              </div>
+              <div>
+                <h3 className="text-white font-bold text-base">
+                  Add Expense / Payout
+                </h3>
+                <p className="text-indigo-200 text-xs">
+                  {selectedOption === "internal"
+                    ? "Internal Employee"
+                    : selectedOption === "os"
+                    ? "3rd Party / OS Payout"
+                    : "Select type to proceed"}
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={onClose}
+              className="w-8 h-8 rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center transition"
+            >
+              <X className="w-4 h-4 text-white" />
+            </button>
+          </div>
+
+          {!selectedOption ? (
+            <OptionSelection />
+          ) : selectedOption === "internal" ? (
+            internalFormJSX
+          ) : (
+            osFormJSX
+          )}
+        </div>
+      </div>
+
       {bulkMismatch && (
         <MismatchConfirmModal
           matched={bulkMismatch.matched}
           mismatches={bulkMismatch.mismatches}
           onProceed={handleProceedWithMatched}
-          onCancel={() => {
-            setBulkMismatch(null);
-            setBulkLoading(false);
-          }}
+          onCancel={() => setBulkMismatch(null)}
         />
       )}
+
       {bulkResult && (
         <BulkResultModal
           result={bulkResult}
           onClose={() => {
             setBulkResult(null);
-            if (bulkResult.added > 0) {
-              onSaved?.();
-              onClose();
-            }
+            if (bulkResult.added > 0) setShowViewPage(true);
           }}
         />
       )}
+
       {osBulkResult && (
         <BulkResultModal
           result={osBulkResult}
           onClose={() => {
             setOsBulkResult(null);
-            if (osBulkResult.added > 0) {
-              onSaved?.();
-              onClose();
-            }
+            if (osBulkResult.added > 0) setShowOsRecords(true);
           }}
         />
       )}
 
-      <div className="fixed inset-0 z-[99999]">
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="absolute inset-0 bg-black/50 backdrop-blur-sm"
-          onClick={onClose}
+      {confirmModal && (
+        <ConfirmModal
+          modal={confirmModal}
+          onConfirm={confirmModal.onConfirm}
+          onCancel={confirmModal.onCancel}
         />
-        <div className="absolute inset-0 flex items-center justify-center p-4 pointer-events-none">
-          <motion.div
-            initial={{ opacity: 0, scale: 0.96, y: 16 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.96 }}
-            transition={{ duration: 0.2 }}
-            className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col pointer-events-auto overflow-hidden"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div
-              className={`flex items-center justify-between px-6 py-4 bg-gradient-to-r ${hc.gradient} text-white flex-shrink-0`}
-            >
-              <div className="flex items-center gap-3">
-                <div className="p-2 bg-white/20 rounded-xl">
-                  {selectedOption === "internal" ? (
-                    <Users className="w-5 h-5" />
-                  ) : selectedOption === "os" ? (
-                    <FileText className="w-5 h-5" />
-                  ) : (
-                    <Plus className="w-5 h-5" />
-                  )}
-                </div>
-                <div>
-                  <h3 className="font-bold text-lg leading-tight">
-                    {hc.title}
-                  </h3>
-                  <p className="text-white/80 text-xs">
-                    {selectedOption === "internal"
-                      ? "Salary, Reimbursement, Bonus, Loan"
-                      : selectedOption === "os"
-                      ? "Vendor, Consultant, Contract Staff"
-                      : "Select the type of expense to continue"}
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setShowViewPage(true)}
-                  className="flex items-center gap-2 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 text-white transition-all text-xs font-semibold"
-                >
-                  <Users className="w-3.5 h-3.5" />
-                  Internal Records
-                </button>
-                <button
-                  onClick={() => setShowOsRecords(true)}
-                  className="flex items-center gap-2 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/10 text-white transition-all text-xs font-semibold"
-                >
-                  <FileText className="w-3.5 h-3.5" />
-                  OS Records
-                </button>
-                <button
-                  onClick={onClose}
-                  className="text-white/70 hover:text-white transition p-1"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-            <div className="flex-1 overflow-hidden">
-              <AnimatePresence mode="wait">
-                {!selectedOption && (
-                  <motion.div
-                    key="options"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                  >
-                    <OptionSelection />
-                  </motion.div>
-                )}
-                {selectedOption === "internal" && (
-                  <motion.div
-                    key="internal"
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -20 }}
-                  >
-                    {internalFormJSX}
-                  </motion.div>
-                )}
-                {selectedOption === "os" && (
-                  <motion.div
-                    key="os"
-                    initial={{ opacity: 0, x: 20 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: -20 }}
-                  >
-                    {osFormJSX}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-          </motion.div>
-        </div>
-      </div>
-    </>,
-    document.body
+      )}
+    </>
   );
 };
 

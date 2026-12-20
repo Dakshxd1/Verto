@@ -6,7 +6,7 @@ import { logExport, EXPORT_ACTIONS } from "../utils/Auditlog.js";
 import {
   Search, Download, Filter, ChevronRight, ChevronLeft,
   ChevronDown, ChevronUp, Building2, TrendingUp, TrendingDown,
-  AlertTriangle, RefreshCw, X, Calendar, Loader2, Info
+  AlertTriangle, RefreshCw, X, Calendar, Loader2, Info, LayoutGrid
 } from 'lucide-react';
 
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
@@ -41,6 +41,24 @@ const DEPT_COLORS = {
 const getDeptStyle = (name) => DEPT_COLORS[name] || DEPT_COLORS['Others'];
 
 // ─── SORT ICON ─────────────────────────────────────────────────────────────────
+
+// Supabase returns max 1000 rows per request, so read page by page
+const fetchAllPages = async (buildQuery) => {
+  const pageSize = 1000;
+  let from = 0;
+  let all = [];
+  while (true) {
+    const { data, error } = await buildQuery().range(from, from + pageSize - 1);
+    if (error) throw error;
+    all = all.concat(data || []);
+    if (!data || data.length < pageSize) break;
+    from += pageSize;
+  }
+  return all;
+};
+
+const DEPT_ORDER = ['OS', 'REC', 'TEMP', 'PROJ'];
+
 const SortIcon = ({ col, sortConfig }) => {
   if (sortConfig.key !== col) return <ChevronDown className="w-3 h-3 opacity-25 ml-1" />;
   return sortConfig.dir === 'asc'
@@ -149,7 +167,7 @@ const ProfitCenterPL = () => {
   const [page, setPage]         = useState(1);
   const [sortConfig, setSort]   = useState({ key: 'pl_month', dir: 'desc' });
   const [tooltip, setTooltip]   = useState(null); // { key, value, x, y }
-  
+
   // ── Auth state ──────────────────────────────────────────────────
   const [userRole, setUserRole] = useState(null);   // 'admin' | 'manager' | 'employee' | 'intern' | 'none'
   const [userDeptCode, setUserDeptCode] = useState(null); // e.g. 'OS', 'REC'
@@ -158,15 +176,19 @@ const ProfitCenterPL = () => {
   // FY Navigation state
   const [fy, setFy] = useState('');
 
+  // ── Department KPI toggle + export loading state ───────────────
+  const [showDeptKpis, setShowDeptKpis] = useState(true);   // set false to hide by default
+  const [exporting, setExporting] = useState(false);
+
   // ── Auth: get role + dept ──────────────────────────────────────
   useEffect(() => {
     const loadAuth = async () => {
       setAuthLoading(true);
       try {
         const { data: { user } } = await supabase.auth.getUser();
-        if (!user) { 
-          setUserRole('none'); 
-          setAuthLoading(false); 
+        if (!user) {
+          setUserRole('none');
+          setAuthLoading(false);
           return;
         }
 
@@ -277,19 +299,19 @@ const ProfitCenterPL = () => {
     return d;
   }, [rows, search, deptFilter, sortConfig]);
 
-  // ── KPIs ───────────────────────────────────────────────────────
-  const kpis = useMemo(() => {
-    const sum = (key) => filtered.reduce((s, r) => s + (Number(r[key]) || 0), 0);
-    return {
-      totalInvoice:   sum('total_invoice_value'),
-      vertoFeeEarned: sum('verto_fee_earned'),
-      feeReceived:    sum('verto_fee_received'),
-      notReceived:    sum('money_not_received'),
-      expense:        sum('monthly_expense'),
-      actualProfit:   sum('actual_profit_post_tds'),
-      cnBadDebt:      sum('cn_bad_debt'),
-      tds:            sum('tds'),
-    };
+  // ── Department-wise KPIs ───────────────────────────────────────
+  const deptKpis = useMemo(() => {
+    const map = {};
+    filtered.forEach(r => {
+      const code = r.dept_code || r.dept_name;
+      if (!map[code]) map[code] = { code, name: r.dept_name, received: 0, expense: 0, profit: 0, outstanding: 0 };
+      map[code].received    += Number(r.verto_fee_received) || 0;
+      map[code].expense     += Number(r.monthly_expense) || 0;
+      map[code].profit      += Number(r.actual_profit_post_tds) || 0;
+      map[code].outstanding += Number(r.money_not_received) || 0;
+    });
+    const idx = (c) => (DEPT_ORDER.indexOf(c) < 0 ? 99 : DEPT_ORDER.indexOf(c));
+    return Object.values(map).sort((a, b) => idx(a.code) - idx(b.code));
   }, [filtered]);
 
   // ── Pagination ─────────────────────────────────────────────────
@@ -306,34 +328,143 @@ const ProfitCenterPL = () => {
     }));
   };
 
-  // ── Excel export ───────────────────────────────────────────────
-  const exportExcel = () => {
-    const headers = COLUMNS.map(c => c.label);
-    const exportRows = filtered.map(r =>
-      COLUMNS.map(c => {
-        const v = r[c.key];
-        return (c.align === 'right' && v !== undefined) ? Number(v) : v;
-      })
-    );
-    // totals row
-    const totals = COLUMNS.map(c => {
-      if (c.key === 'month_label') return 'TOTAL';
-      if (c.key === 'dept_name') return '';
-      if (c.align === 'right') return filtered.reduce((s, r) => s + (Number(r[c.key]) || 0), 0);
-      return '';
-    });
+  // ── Excel export: P&L summary + one sheet per department ───────
+  const exportExcel = async () => {
+    if (!filtered.length) return;
+    setExporting(true);
+    try {
+      const wb = XLSX.utils.book_new();
 
-    const wb = XLSX.utils.book_new();
-    const ws = XLSX.utils.aoa_to_sheet([headers, ...exportRows, totals]);
-    ws['!cols'] = COLUMNS.map(() => ({ wch: 20 }));
-    XLSX.utils.book_append_sheet(wb, ws, 'P&L');
-    XLSX.writeFile(wb, `Verto_PL_${new Date().toISOString().slice(0,10)}.xlsx`);
-    logExport({
-      action:      EXPORT_ACTIONS.EXCEL,
-      category:    "Reports",
-      description: `Downloaded Profit & Loss Excel (${filtered.length} rows)`,
-      meta:        { rows: filtered.length },
-    });
+      // 1) Summary sheet (same as before)
+      const headers = COLUMNS.map(c => c.label);
+      const exportRows = filtered.map(r =>
+        COLUMNS.map(c => {
+          const v = r[c.key];
+          return (c.align === 'right' && v !== undefined) ? Number(v) : v;
+        })
+      );
+      const totalsRow = COLUMNS.map(c => {
+        if (c.key === 'month_label') return 'TOTAL';
+        if (c.key === 'dept_name') return '';
+        if (c.align === 'right') return filtered.reduce((s, r) => s + (Number(r[c.key]) || 0), 0);
+        return '';
+      });
+      const wsSummary = XLSX.utils.aoa_to_sheet([headers, ...exportRows, totalsRow]);
+      wsSummary['!cols'] = COLUMNS.map(() => ({ wch: 20 }));
+      XLSX.utils.book_append_sheet(wb, wsSummary, 'P&L');
+
+      // 2) Invoice + expense detail, same filters as the screen
+      const applyFilters = (q) => {
+        if (dateFrom) q = q.gte('pl_month', dateFrom);
+        if (dateTo)   q = q.lte('pl_month', dateTo);
+        if (userRole === 'manager' && userDeptCode) q = q.eq('dept_code', userDeptCode);
+        if (userRole === 'admin' && deptFilter !== 'All') q = q.eq('dept_name', deptFilter);
+        return q;
+      };
+      const invAll = await fetchAllPages(() =>
+        applyFilters(supabase.from('profit_center_invoice_detail_view').select('*'))
+          .order('pl_month').order('department_id').order('invoice_id')
+      );
+      const expAll = await fetchAllPages(() =>
+        applyFilters(supabase.from('profit_center_expense_detail_view').select('*'))
+          .order('pl_month').order('department_id').order('source_id').order('expense_source')
+      );
+
+      // keep only the month+department rows visible in the table (respects search)
+      const keep = new Set(filtered.map(r => `${r.pl_month}|${r.department_id}`));
+      const invoices = invAll.filter(r => keep.has(`${r.pl_month}|${r.department_id}`));
+      const expenses = expAll.filter(r => keep.has(`${r.pl_month}|${r.department_id}`));
+
+      const n = (v) => Number(v) || 0;
+      const pct = (part, whole) => (whole ? Math.round((part / whole) * 10000) / 100 : 0);
+      const sumBy = (rows, keyFn, valFn) => {
+        const m = {};
+        rows.forEach(r => { const k = keyFn(r); m[k] = (m[k] || 0) + valFn(r); });
+        return m;
+      };
+      const byMonthThenBig = (valKey) => (a, b) =>
+        String(a.pl_month).localeCompare(String(b.pl_month)) || n(b[valKey]) - n(a[valKey]);
+
+      // 3) One sheet per department
+      const depts = [...new Map(filtered.map(r => [r.department_id, r])).values()];
+      const usedNames = new Set(['P&L']);
+
+      depts.forEach((dRow) => {
+        const inv = invoices.filter(r => r.department_id === dRow.department_id).sort(byMonthThenBig('verto_fee'));
+        const exp = expenses.filter(r => r.department_id === dRow.department_id).sort(byMonthThenBig('amount'));
+
+        const invMonth = sumBy(inv, r => r.pl_month, r => n(r.verto_fee));
+        const invTotal = inv.reduce((s, r) => s + n(r.verto_fee), 0);
+        const expMonth = sumBy(exp, r => r.pl_month, r => n(r.amount));
+        const expTotal = exp.reduce((s, r) => s + n(r.amount), 0);
+        const sumInv = (k) => inv.reduce((s, r) => s + n(r[k]), 0);
+
+        const rows = [];
+        rows.push([`${dRow.dept_name} (${dRow.dept_code}) — Invoices`]);
+        rows.push([
+          'Month', 'Invoice No', 'Client', 'Invoice Date', 'Invoice Value',
+          'Verto Fee Earned', 'TDS', 'Fee Post TDS', 'Fee Received',
+          'Money Not Received', 'CN / Bad Debt',
+          '% of Dept Fee (Month)', '% of Dept Fee (Period)',
+        ]);
+        if (!inv.length) rows.push(['No invoices in the selected period']);
+        inv.forEach(r => rows.push([
+          r.month_label, r.invoice_number, r.client_name || '', r.invoice_date,
+          n(r.invoice_value), n(r.verto_fee), n(r.tds), n(r.verto_fee_post_tds),
+          n(r.verto_fee_received), n(r.money_not_received), n(r.cn_bad_debt),
+          pct(n(r.verto_fee), invMonth[r.pl_month]),
+          pct(n(r.verto_fee), invTotal),
+        ]));
+        rows.push([
+          'TOTAL', `${inv.length} invoices`, '', '',
+          sumInv('invoice_value'), sumInv('verto_fee'), sumInv('tds'), sumInv('verto_fee_post_tds'),
+          sumInv('verto_fee_received'), sumInv('money_not_received'), sumInv('cn_bad_debt'),
+          '', inv.length ? 100 : '',
+        ]);
+
+        rows.push([]);
+        rows.push([]);
+        rows.push([`${dRow.dept_name} (${dRow.dept_code}) — Expenses`]);
+        rows.push([
+          'Month', 'Source', 'Item / Payee', 'Head', 'Reference', 'Type',
+          'Share to Dept (%)', 'Amount',
+          '% of Dept Expense (Month)', '% of Dept Expense (Period)',
+        ]);
+        if (!exp.length) rows.push(['No expenses in the selected period']);
+        exp.forEach(r => rows.push([
+          r.month_label, r.expense_source, r.item_name || '', r.head || '',
+          r.reference_no || '', r.cost_type, n(r.alloc_pct), n(r.amount),
+          pct(n(r.amount), expMonth[r.pl_month]),
+          pct(n(r.amount), expTotal),
+        ]));
+        rows.push([
+          'TOTAL', `${exp.length} items`, '', '', '', '', '', expTotal,
+          '', exp.length ? 100 : '',
+        ]);
+
+        const ws = XLSX.utils.aoa_to_sheet(rows);
+        ws['!cols'] = [14, 26, 30, 20, 20, 14, 18, 18, 22, 22, 16, 20, 20].map(w => ({ wch: w }));
+
+        let name = String(dRow.dept_name || 'Dept').replace(/[\\/?*[\]:]/g, '').slice(0, 31);
+        let k = 2;
+        while (usedNames.has(name)) name = `${name.slice(0, 28)} ${k++}`;
+        usedNames.add(name);
+        XLSX.utils.book_append_sheet(wb, ws, name);
+      });
+
+      XLSX.writeFile(wb, `Verto_PL_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      logExport({
+        action:      EXPORT_ACTIONS.EXCEL,
+        category:    "Reports",
+        description: `Downloaded Profit & Loss Excel (${filtered.length} rows, ${depts.length} department sheets)`,
+        meta:        { rows: filtered.length, invoices: invoices.length, expenses: expenses.length },
+      });
+    } catch (e) {
+      console.error('P&L export failed:', e);
+      alert('Export failed: ' + (e.message || e));
+    } finally {
+      setExporting(false);
+    }
   };
 
   // ── Totals row ─────────────────────────────────────────────────
@@ -368,6 +499,16 @@ const ProfitCenterPL = () => {
         </div>
         <div className="flex items-center gap-2">
           <button
+            onClick={() => setShowDeptKpis(v => !v)}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg border text-sm font-semibold transition ${
+              showDeptKpis
+                ? 'bg-blue-50 border-blue-200 text-blue-700'
+                : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+            }`}
+          >
+            <LayoutGrid className="w-4 h-4" />Department KPIs
+          </button>
+          <button
             onClick={fetchData}
             disabled={loading || authLoading}
             className="p-2 rounded-lg border border-gray-200 bg-white text-gray-500 hover:bg-gray-50 transition disabled:opacity-40"
@@ -377,10 +518,11 @@ const ProfitCenterPL = () => {
           </button>
           <button
             onClick={exportExcel}
-            disabled={!filtered.length || userRole === 'employee' || userRole === 'intern' || userRole === 'none'}
+            disabled={!filtered.length || exporting || userRole === 'employee' || userRole === 'intern' || userRole === 'none'}
             className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition disabled:opacity-40"
           >
-            <Download className="w-4 h-4" />Export Excel
+            {exporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+            {exporting ? 'Preparing…' : 'Export Excel'}
           </button>
         </div>
       </div>
@@ -415,7 +557,7 @@ const ProfitCenterPL = () => {
             {allDepts.map(d => <option key={d} value={d}>{d === 'All' ? 'All Departments' : d}</option>)}
           </select>
         )}
-        
+
         {/* Manager: show locked dept badge */}
         {userRole === 'manager' && userDeptCode && (
           <div className="flex items-center gap-1.5 px-3 py-2 bg-blue-50 border border-blue-200 rounded-lg text-xs font-semibold text-blue-700">
@@ -510,19 +652,24 @@ const ProfitCenterPL = () => {
         </div>
       )}
 
-      {/* ── KPI CARDS ── */}
-      {!loading && !error && !authLoading && 
-       userRole !== 'employee' && userRole !== 'intern' && userRole !== 'none' && 
-       filtered.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-          <KpiCard label="Total Invoice"   value={fmt(kpis.totalInvoice)}   color="blue"   icon={Building2}     delay={0.00} />
-          <KpiCard label="Verto Fee Earned" value={fmt(kpis.vertoFeeEarned)} color="blue"   icon={TrendingUp}    delay={0.04} />
-          <KpiCard label="Fee Received"    value={fmt(kpis.feeReceived)}    color="emerald" icon={TrendingUp}   delay={0.08} sub="Proportional" />
-          <KpiCard label="Not Received"    value={fmt(kpis.notReceived)}    color="amber"  icon={AlertTriangle} delay={0.12} sub="Outstanding" />
-          <KpiCard label="Total TDS"       value={fmt(kpis.tds)}            color="rose"   icon={TrendingDown}  delay={0.16} />
-          <KpiCard label="CN / Bad Debt"   value={fmt(kpis.cnBadDebt)}      color="rose"   icon={AlertTriangle} delay={0.20} />
-          <KpiCard label="Monthly Expense" value={fmt(kpis.expense)}        color="violet" icon={TrendingDown}  delay={0.24} sub="Non-billable only" />
-          <KpiCard label="Actual Profit"   value={fmt(kpis.actualProfit)}   color={kpis.actualProfit >= 0 ? 'emerald' : 'rose'} icon={TrendingUp} delay={0.28} sub="Post TDS" />
+      {/* ── DEPARTMENT KPI CARDS ── */}
+      {showDeptKpis && !loading && !error && !authLoading &&
+       userRole !== 'employee' && userRole !== 'intern' && userRole !== 'none' &&
+       deptKpis.length > 0 && (
+        <div className="space-y-4">
+          {deptKpis.map((d, i) => (
+            <div key={d.code}>
+              <p className="text-xs font-bold uppercase tracking-widest text-gray-500 mb-2">
+                {d.name} ({d.code})
+              </p>
+              <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
+                <KpiCard label={`${d.code} Received`}    value={fmt(d.received)}    color="emerald" icon={TrendingUp}    delay={i * 0.05} sub="Verto fee received" />
+                <KpiCard label={`${d.code} Exp`}         value={fmt(d.expense)}     color="violet"  icon={TrendingDown}  delay={i * 0.05 + 0.03} sub="Monthly expense" />
+                <KpiCard label={`${d.code} Profit`}      value={fmt(d.profit)}      color={d.profit >= 0 ? 'emerald' : 'rose'} icon={TrendingUp} delay={i * 0.05 + 0.06} sub="Actual, post TDS" />
+                <KpiCard label={`${d.code} Outstanding`} value={fmt(d.outstanding)} color="amber"   icon={AlertTriangle} delay={i * 0.05 + 0.09} sub="Not received" />
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
@@ -755,8 +902,8 @@ const ProfitCenterPL = () => {
         )}
 
         {/* ── PAGINATION ── */}
-        {!loading && !authLoading && 
-         userRole !== 'employee' && userRole !== 'intern' && userRole !== 'none' && 
+        {!loading && !authLoading &&
+         userRole !== 'employee' && userRole !== 'intern' && userRole !== 'none' &&
          filtered.length > 0 && (
           <div className="px-5 py-3 border-t border-gray-100 bg-gray-50/50 flex items-center justify-between">
             <p className="text-xs text-gray-500">
@@ -809,8 +956,8 @@ const ProfitCenterPL = () => {
       </div>
 
       {/* ── LEGEND ── */}
-      {!loading && !authLoading && 
-       userRole !== 'employee' && userRole !== 'intern' && userRole !== 'none' && 
+      {!loading && !authLoading &&
+       userRole !== 'employee' && userRole !== 'intern' && userRole !== 'none' &&
        filtered.length > 0 && (
         <div className="bg-white border border-gray-200 rounded-xl px-5 py-3 flex flex-wrap gap-4 text-xs text-gray-500">
           <span className="font-semibold text-gray-700 mr-2">Legend:</span>

@@ -40,6 +40,7 @@ const ExpenseRecordsView = ({ onClose }) => {
   const [loading, setLoading] = useState(true);
   const [records, setRecords] = useState([]);
   const [bulkFolders, setBulkFolders] = useState([]);
+  const [allBulkRows, setAllBulkRows] = useState([]);
   const [singleRecords, setSingleRecords] = useState([]);
   const [search, setSearch] = useState("");
   const [editingId, setEditingId] = useState(null);
@@ -73,6 +74,7 @@ const ExpenseRecordsView = ({ onClose }) => {
     try {
       if (range.from && range.to && range.from > range.to) {
         setBulkFolders([]);
+        setAllBulkRows([]);
         setSingleRecords([]);
         setRecords([]);
         return;
@@ -85,7 +87,11 @@ const ExpenseRecordsView = ({ onClose }) => {
           supabase
             .from("employee_expense_payouts")
             .select(
-              "bulk_batch_id, bulk_batch_code, bulk_file_name, bulk_upload_date, net_payment, payment_amount, income_tax_deducted"
+              `
+              *,
+              entity_master(entity_name),
+              departments_master(dept_name)
+            `
             )
             .eq("entry_type", "bulk")
             .not("bulk_batch_id", "is", null),
@@ -95,6 +101,8 @@ const ExpenseRecordsView = ({ onClose }) => {
           .order("bulk_upload_date", { ascending: false })
           .order("id")
       );
+
+      setAllBulkRows(bulkData || []);
 
       const grouped = {};
       bulkData.forEach((row) => {
@@ -262,13 +270,17 @@ const ExpenseRecordsView = ({ onClose }) => {
         p_payout_id: rowId,
       });
       if (error) throw error;
-      // Remove from expanded rows locally
+
+      const deleted = allBulkRows.find((r) => r.id === rowId);
+
+      // Remove from expanded rows and all bulk rows locally
       setExpandedRows((prev) => prev.filter((r) => r.id !== rowId));
+      setAllBulkRows((prev) => prev.filter((r) => r.id !== rowId));
+
       // Update folder count/totals live
       setBulkFolders((prev) =>
         prev.map((f) => {
-          if (f.batchId !== expandedBatch) return f;
-          const deleted = expandedRows.find((r) => r.id === rowId);
+          if (f.batchId !== deleted?.bulk_batch_id) return f;
           return {
             ...f,
             count: f.count - 1,
@@ -297,6 +309,7 @@ const ExpenseRecordsView = ({ onClose }) => {
       income_tax_deducted: row.income_tax_deducted,
       remarks: row.remarks || "",
       payment_description: row.payment_description || "",
+      date_of_pay: row.date_of_pay || "",
     });
   };
 
@@ -305,6 +318,8 @@ const ExpenseRecordsView = ({ onClose }) => {
   // =====================================================
   const handleUpdate = async () => {
     try {
+      if (!editData.date_of_pay) throw new Error("Date of pay is required");
+
       const newAmount = parseFloat(editData.payment_amount);
       const newTax = parseFloat(editData.income_tax_deducted);
       const { error } = await supabase
@@ -315,6 +330,7 @@ const ExpenseRecordsView = ({ onClose }) => {
           net_payment: newAmount - newTax,
           payment_description: editData.payment_description,
           remarks: editData.remarks,
+          date_of_pay: editData.date_of_pay,
         })
         .eq("id", editingId);
 
@@ -459,22 +475,79 @@ const ExpenseRecordsView = ({ onClose }) => {
   };
 
   // =====================================================
-  // FILTER
+  // GLOBAL BULK SEARCH — ALL BATCHES
   // =====================================================
-  const filteredBulkFolders = bulkFolders.filter(
-    (f) =>
-      f.batchCode?.toLowerCase().includes(search.toLowerCase()) ||
-      f.fileName?.toLowerCase().includes(search.toLowerCase())
-  );
 
+  const searchText = search.trim().toLowerCase();
+
+  const matchesBulkSearch = (r) => {
+    const searchableText = [
+      r.emp_code,
+      r.employee_name,
+      r.pay_head,
+      r.payment_description,
+      r.remarks,
+      r.bank_name,
+      r.designation,
+      r.payment_amount,
+      r.income_tax_deducted,
+      r.net_payment,
+      r.date_of_pay,
+      r.bulk_batch_code,
+      r.bulk_file_name,
+      r.departments_master?.dept_name,
+      r.entity_master?.entity_name,
+    ]
+      .filter((value) => value !== null && value !== undefined)
+      .join(" ")
+      .toLowerCase();
+
+    return searchableText.includes(searchText);
+  };
+
+  // Search employee records across every batch
+  const filteredAllBulkRows = searchText
+    ? allBulkRows.filter(matchesBulkSearch)
+    : [];
+
+  // Get matching employees for an individual batch
+  const getBatchSearchRows = (batchId) =>
+    filteredAllBulkRows.filter(
+      (row) => row.bulk_batch_id === batchId
+    );
+
+  // Show every batch containing a matching employee
+  const filteredBulkFolders = bulkFolders.filter((folder) => {
+    if (!searchText) {
+      return true;
+    }
+
+    const batchMatches =
+      folder.batchCode?.toLowerCase().includes(searchText) ||
+      folder.fileName?.toLowerCase().includes(searchText);
+
+    return (
+      batchMatches ||
+      getBatchSearchRows(folder.batchId).length > 0
+    );
+  });
+
+  // Existing manual search
   const filteredSingleRecords = singleRecords.filter((r) => {
     const text = `
       ${r.emp_code}
       ${r.employee_name}
       ${r.pay_head}
       ${r.payment_description}
+      ${r.payment_amount}
+      ${r.income_tax_deducted}
+      ${r.net_payment}
+      ${r.bank_name}
+      ${r.remarks}
+      ${r.designation}
     `.toLowerCase();
-    return text.includes(search.toLowerCase());
+
+    return text.includes(searchText);
   });
 
   // ── Export every bulk batch currently shown, only rows inside the date range ──
@@ -672,7 +745,7 @@ const ExpenseRecordsView = ({ onClose }) => {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400" />
             <input
               type="text"
-              placeholder="Search batch, employee, pay head…"
+              placeholder="Search employee, code, amount, tax, bank, department..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full h-9 bg-[#f7f8fb] border border-slate-200 rounded-xl pl-9 pr-4 text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:border-[#1e3a5f] focus:bg-white transition-all"
@@ -800,6 +873,12 @@ const ExpenseRecordsView = ({ onClose }) => {
                                 <span className="text-[10px] bg-[#eef3fa] text-[#1e3a5f] px-2 py-0.5 rounded-full font-semibold">
                                   Bulk Upload
                                 </span>
+                                {searchText && getBatchSearchRows(folder.batchId).length > 0 && (
+                                  <span className="text-[10px] bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full font-semibold">
+                                    {getBatchSearchRows(folder.batchId).length} match
+                                    {getBatchSearchRows(folder.batchId).length !== 1 ? "es" : ""}
+                                  </span>
+                                )}
                               </div>
 
                               <p className="text-xs text-slate-500 mt-1 truncate">
@@ -945,7 +1024,8 @@ const ExpenseRecordsView = ({ onClose }) => {
                       </div>
 
                       {/* Expanded Rows */}
-                      {expandedBatch === folder.batchId && (
+                      {(expandedBatch === folder.batchId ||
+                        (searchText && getBatchSearchRows(folder.batchId).length > 0)) && (
                         <div className="border-t border-emerald-100 overflow-x-auto">
                           <table className="w-full text-sm border-collapse">
                             <thead>
@@ -978,7 +1058,27 @@ const ExpenseRecordsView = ({ onClose }) => {
                               </tr>
                             </thead>
                             <tbody>
-                              {expandedRows.map((row) => (
+                              {(searchText
+                                ? getBatchSearchRows(folder.batchId).length === 0
+                                : expandedRows.filter(
+                                    (row) => row.bulk_batch_id === folder.batchId
+                                  ).length === 0
+                              ) && (
+                                <tr>
+                                  <td
+                                    colSpan={14}
+                                    className="text-center py-8 text-sm text-slate-400"
+                                  >
+                                    No matching employee records found.
+                                  </td>
+                                </tr>
+                              )}
+                              {(searchText
+                                ? getBatchSearchRows(folder.batchId)
+                                : expandedRows.filter(
+                                    (row) => row.bulk_batch_id === folder.batchId
+                                  )
+                              ).map((row) => (
                                 <tr
                                   key={row.id}
                                   className="border-b border-slate-100 hover:bg-slate-50 transition-colors"
@@ -1054,9 +1154,19 @@ const ExpenseRecordsView = ({ onClose }) => {
                                   <td className="px-3 py-2.5 text-slate-500 text-[10px] whitespace-nowrap">
                                     {row.bank_name || "—"}
                                   </td>
+
+                                  {/* Date of Pay — editable */}
                                   <td className="px-3 py-2.5 text-slate-500 text-[11px] whitespace-nowrap">
-                                    {fmtDate(row.date_of_pay)}
+                                    {editingId === row.id ? (
+                                      <input
+                                        type="date"
+                                        value={editData.date_of_pay}
+                                        onChange={(e) => setEditData({ ...editData, date_of_pay: e.target.value })}
+                                        className="w-[130px] border border-slate-200 bg-[#f7f8fb] rounded-lg px-2 py-1 text-[11px] text-slate-800 focus:outline-none focus:border-[#1e3a5f] focus:bg-white"
+                                      />
+                                    ) : fmtDate(row.date_of_pay)}
                                   </td>
+
                                   {/* Remarks — editable */}
                                   <td className="px-3 py-2.5">
                                     {editingId === row.id ? (
@@ -1099,7 +1209,7 @@ const ExpenseRecordsView = ({ onClose }) => {
                                         <button
                                           onClick={async () => {
                                             await handleUpdate();
-                                            await loadBatch(expandedBatch);
+                                            await loadBatch(row.bulk_batch_id);
                                           }}
                                           className="h-7 px-2.5 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 text-[10px] font-semibold hover:bg-emerald-100 transition-colors whitespace-nowrap"
                                         >
@@ -1177,7 +1287,20 @@ const ExpenseRecordsView = ({ onClose }) => {
                           </table>
                           <div className="px-5 py-2.5 bg-emerald-50/30 border-t border-emerald-100 flex items-center justify-between">
                             <p className="text-[11px] text-emerald-700 font-medium">
-                              {expandedRows.length} employee{expandedRows.length !== 1 ? "s" : ""} in this batch
+                              {searchText
+                                ? getBatchSearchRows(folder.batchId).length
+                                : expandedRows.filter(
+                                    (row) => row.bulk_batch_id === folder.batchId
+                                  ).length
+                              }{" "}
+                              matching employee
+                              {(searchText
+                                ? getBatchSearchRows(folder.batchId).length
+                                : expandedRows.filter(
+                                    (row) => row.bulk_batch_id === folder.batchId
+                                  ).length) !== 1
+                                ? "s"
+                                : ""}
                             </p>
                             <button
                               onClick={collapseBatch}
@@ -1217,6 +1340,7 @@ const ExpenseRecordsView = ({ onClose }) => {
                           "Employee",
                           "Department",
                           "Pay Head",
+                          "Date",
                           "Amount",
                           "Tax",
                           "Description",
@@ -1270,6 +1394,18 @@ const ExpenseRecordsView = ({ onClose }) => {
                           {/* Pay Head */}
                           <td className="px-4 py-3 text-slate-500 text-[12.5px] whitespace-nowrap">
                             {row.pay_head}
+                          </td>
+
+                          {/* Date of Pay — editable */}
+                          <td className="px-4 py-3 text-slate-500 text-[11px] whitespace-nowrap">
+                            {editingId === row.id ? (
+                              <input
+                                type="date"
+                                value={editData.date_of_pay}
+                                onChange={(e) => setEditData({ ...editData, date_of_pay: e.target.value })}
+                                className="w-[130px] border border-slate-200 bg-[#f7f8fb] rounded-lg px-2 py-1 text-[11px] text-slate-800 focus:outline-none focus:border-[#1e3a5f] focus:bg-white"
+                              />
+                            ) : fmtDate(row.date_of_pay)}
                           </td>
 
                           {/* Amount — editable */}

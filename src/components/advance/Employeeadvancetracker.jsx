@@ -1,9 +1,19 @@
 import { useState, useEffect, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
-  Plus, Search, Edit2, Trash2, X, Save,
-  TrendingUp, AlertCircle, CheckCircle2, Clock, Upload, FileSpreadsheet,
-  Lock
+  Plus,
+  Search,
+  Edit2,
+  Trash2,
+  X,
+  Save,
+  TrendingUp,
+  AlertCircle,
+  CheckCircle2,
+  Clock,
+  Upload,
+  FileSpreadsheet,
+  Lock,
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import supabase from "../../lib/supabaseClient";
@@ -25,12 +35,18 @@ const emptyForm = {
 
 function StatCard({ label, value, icon: Icon, color, bg }) {
   return (
-    <div className={`rounded-2xl p-5 ${bg} flex items-center gap-4 shadow-sm border border-blue-100`}>
-      <div className={`w-12 h-12 rounded-xl flex items-center justify-center ${color}`}>
+    <div
+      className={`rounded-2xl p-5 ${bg} flex items-center gap-4 shadow-sm border border-blue-100`}
+    >
+      <div
+        className={`w-12 h-12 rounded-xl flex items-center justify-center ${color}`}
+      >
         <Icon className="w-6 h-6 text-white" />
       </div>
       <div>
-        <p className="text-xs text-blue-600 font-semibold uppercase tracking-wide">{label}</p>
+        <p className="text-xs text-blue-600 font-semibold uppercase tracking-wide">
+          {label}
+        </p>
         <p className="text-2xl font-bold text-blue-900">{value}</p>
       </div>
     </div>
@@ -103,8 +119,8 @@ export default function EmployeeAdvanceTracker() {
     return Math.max(
       0,
       (parseFloat(amount) || 0) +
-      (parseFloat(interest) || 0) -
-      (parseFloat(paidBack) || 0)
+        (parseFloat(interest) || 0) -
+        (parseFloat(paidBack) || 0)
     );
   }
 
@@ -121,7 +137,11 @@ export default function EmployeeAdvanceTracker() {
     if (!form.employee_name || !form.advance_amount) return;
     setSaving(true);
 
-    const pending_due = calcPendingDue(form.advance_amount, form.interest, form.paid_back);
+    const pending_due = calcPendingDue(
+      form.advance_amount,
+      form.interest,
+      form.paid_back
+    );
 
     const payload = {
       employee_name: form.employee_name,
@@ -136,7 +156,10 @@ export default function EmployeeAdvanceTracker() {
     };
 
     if (editRecord) {
-      await supabase.from("employee_advance_tracker").update(payload).eq("id", editRecord.id);
+      await supabase
+        .from("employee_advance_tracker")
+        .update(payload)
+        .eq("id", editRecord.id);
     } else {
       await supabase.from("employee_advance_tracker").insert([payload]);
     }
@@ -146,14 +169,25 @@ export default function EmployeeAdvanceTracker() {
   }
 
   async function handleDelete(id) {
-    await supabase.from("employee_advance_tracker").delete().eq("id", id);
+    const { error } = await supabase
+      .from("employee_advance_tracker")
+      .delete()
+      .eq("id", id);
+    if (error) {
+      alert("Delete failed: " + error.message);
+      return;
+    }
     setDeleteId(null);
     fetchRecords();
   }
 
   function handleEmployeeSelect(name) {
     const emp = employees.find((e) => e.name === name);
-    setForm((f) => ({ ...f, employee_name: name, department: emp?.department || f.department }));
+    setForm((f) => ({
+      ...f,
+      employee_name: name,
+      department: emp?.department || f.department,
+    }));
   }
 
   // ── Excel Upload ─────────────────────────────────────────────────────────
@@ -179,69 +213,122 @@ export default function EmployeeAdvanceTracker() {
           row["PaymentHead"] ||
           row["payment head"] ||
           ""
-        ).toString().trim().toLowerCase();
-        return ph === "loan-advance" || ph === "loan advance" || ph === "loanadvance";
+        )
+          .toString()
+          .trim()
+          .toLowerCase();
+        return (
+          ph === "loan-advance" || ph === "loan advance" || ph === "loanadvance"
+        );
       });
 
       if (loanRows.length === 0) {
-        setUploadResult({ success: 0, skipped: 0, message: 'No rows found with Payment Head = "Loan-Advance"' });
+        setUploadResult({
+          success: 0,
+          skipped: 0,
+          message: 'No rows found with Payment Head = "Loan-Advance"',
+        });
         setUploading(false);
         e.target.value = "";
         return;
       }
 
       // Map to DB payload
-      const payloads = loanRows.map((row) => {
-        const amount   = parseFloat(row["Amount (LA)"] || row["Amount"] || row["amount"] || 0) || 0;
-        const interest = parseFloat(row["Interest"] || row["interest"] || 0) || 0;
-        const paidBack = parseFloat(row["Paid back"] || row["Paid Back"] || row["paid_back"] || 0) || 0;
-        const pending_due = Math.max(0, amount + interest - paidBack);
+      const payloads = loanRows
+        .map((row) => {
+          const amount =
+            parseFloat(
+              row["Amount (LA)"] || row["Amount"] || row["amount"] || 0
+            ) || 0;
+          const interest =
+            parseFloat(row["Interest"] || row["interest"] || 0) || 0;
+          const paidBack =
+            parseFloat(
+              row["Paid back"] || row["Paid Back"] || row["paid_back"] || 0
+            ) || 0;
+          const pending_due = Math.max(0, amount + interest - paidBack);
 
-        // Parse date — could be JS Date (cellDates:true) or string
-        let date_of_advance = null;
-        const rawDate =
-          row["Date of Loan=Adv (LA)"] ||
-          row["Date"] ||
-          row["date"] ||
-          row["Date of Advance"] || "";
-        if (rawDate instanceof Date) {
-          date_of_advance = rawDate.toISOString().slice(0, 10);
-        } else if (rawDate) {
-          // Try to parse string
-          const parsed = new Date(rawDate);
-          if (!isNaN(parsed)) date_of_advance = parsed.toISOString().slice(0, 10);
-        }
+          // Parse date — could be JS Date (cellDates:true) or string
+          let date_of_advance = null;
+          const rawDate =
+            row["Date of Loan=Adv (LA)"] ||
+            row["Date"] ||
+            row["date"] ||
+            row["Date of Advance"] ||
+            "";
+          if (rawDate instanceof Date) {
+            date_of_advance = rawDate.toISOString().slice(0, 10);
+          } else if (rawDate) {
+            // Try to parse string
+            const parsed = new Date(rawDate);
+            if (!isNaN(parsed))
+              date_of_advance = parsed.toISOString().slice(0, 10);
+          }
 
-        const rawStatus = (row["Status"] || row["status"] || "Pending").toString().trim();
-        const status = STATUS_OPTIONS.includes(rawStatus) ? rawStatus : "Pending";
+          const rawStatus = (row["Status"] || row["status"] || "Pending")
+            .toString()
+            .trim();
+          const status = STATUS_OPTIONS.includes(rawStatus)
+            ? rawStatus
+            : "Pending";
 
-        return {
-          employee_name: (row["Name"] || row["name"] || row["Employee Name"] || "").toString().trim(),
-          department:    (row["Department"] || row["Dept"] || row["dept"] || row["department"] || "").toString().trim(),
-          date_of_advance,
-          advance_amount: amount,
-          interest,
-          paid_back: paidBack,
-          pending_due,
-          status,
-          remarks: (row["Remarks"] || row["remarks"] || "").toString().trim(),
-        };
-      }).filter((r) => r.employee_name); // skip rows without a name
+          return {
+            employee_name: (
+              row["Name"] ||
+              row["name"] ||
+              row["Employee Name"] ||
+              ""
+            )
+              .toString()
+              .trim(),
+            department: (
+              row["Department"] ||
+              row["Dept"] ||
+              row["dept"] ||
+              row["department"] ||
+              ""
+            )
+              .toString()
+              .trim(),
+            date_of_advance,
+            advance_amount: amount,
+            interest,
+            paid_back: paidBack,
+            pending_due,
+            status,
+            remarks: (row["Remarks"] || row["remarks"] || "").toString().trim(),
+          };
+        })
+        .filter((r) => r.employee_name); // skip rows without a name
 
       if (payloads.length === 0) {
-        setUploadResult({ success: 0, skipped: loanRows.length, message: "No valid rows with employee name found." });
+        setUploadResult({
+          success: 0,
+          skipped: loanRows.length,
+          message: "No valid rows with employee name found.",
+        });
         setUploading(false);
         e.target.value = "";
         return;
       }
 
-      const { error } = await supabase.from("employee_advance_tracker").insert(payloads);
+      const { error } = await supabase
+        .from("employee_advance_tracker")
+        .insert(payloads);
       if (error) throw error;
 
-      setUploadResult({ success: payloads.length, skipped: loanRows.length - payloads.length, message: null });
+      setUploadResult({
+        success: payloads.length,
+        skipped: loanRows.length - payloads.length,
+        message: null,
+      });
       fetchRecords();
     } catch (err) {
-      setUploadResult({ success: 0, skipped: 0, message: `Error: ${err.message}` });
+      setUploadResult({
+        success: 0,
+        skipped: 0,
+        message: `Error: ${err.message}`,
+      });
     }
 
     setUploading(false);
@@ -257,25 +344,61 @@ export default function EmployeeAdvanceTracker() {
     return matchSearch && matchStatus && matchDept;
   });
 
-  const totalAdvanced = records.reduce((s, r) => s + (parseFloat(r.advance_amount) || 0), 0);
-  const totalPending  = records.reduce((s, r) => s + (parseFloat(r.pending_due) || 0), 0);
-  const openCount     = records.filter((r) => r.status !== "Closed").length;
-  const closedCount   = records.filter((r) => r.status === "Closed").length;
+  const totalAdvanced = records.reduce(
+    (s, r) => s + (parseFloat(r.advance_amount) || 0),
+    0
+  );
+  const totalPending = records.reduce(
+    (s, r) => s + (parseFloat(r.pending_due) || 0),
+    0
+  );
+  const openCount = records.filter((r) => r.status !== "Closed").length;
+  const closedCount = records.filter((r) => r.status === "Closed").length;
 
   const fmt = (n) =>
-    `₹${parseFloat(n || 0).toLocaleString("en-IN", { minimumFractionDigits: 0 })}`;
+    `₹${parseFloat(n || 0).toLocaleString("en-IN", {
+      minimumFractionDigits: 0,
+    })}`;
 
   // Live pending due for modal
-  const livePending = calcPendingDue(form.advance_amount, form.interest, form.paid_back);
+  const livePending = calcPendingDue(
+    form.advance_amount,
+    form.interest,
+    form.paid_back
+  );
 
   return (
     <div>
       {/* Stats */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
-        <StatCard label="Total Advanced"    value={fmt(totalAdvanced)} icon={TrendingUp}   color="bg-blue-600"  bg="bg-blue-50" />
-        <StatCard label="Total Pending Due" value={fmt(totalPending)}  icon={AlertCircle}  color="bg-blue-800"  bg="bg-blue-50" />
-        <StatCard label="Open Cases"        value={openCount}          icon={Clock}        color="bg-blue-500"  bg="bg-blue-50" />
-        <StatCard label="Closed Cases"      value={closedCount}        icon={CheckCircle2} color="bg-green-600" bg="bg-green-50" />
+        <StatCard
+          label="Total Advanced"
+          value={fmt(totalAdvanced)}
+          icon={TrendingUp}
+          color="bg-blue-600"
+          bg="bg-blue-50"
+        />
+        <StatCard
+          label="Total Pending Due"
+          value={fmt(totalPending)}
+          icon={AlertCircle}
+          color="bg-blue-800"
+          bg="bg-blue-50"
+        />
+        <StatCard
+          label="Open Cases"
+          value={openCount}
+          icon={Clock}
+          color="bg-blue-500"
+          bg="bg-blue-50"
+        />
+        <StatCard
+          label="Closed Cases"
+          value={closedCount}
+          icon={CheckCircle2}
+          color="bg-green-600"
+          bg="bg-green-50"
+        />
       </div>
 
       {/* Toolbar */}
@@ -297,7 +420,9 @@ export default function EmployeeAdvanceTracker() {
               onChange={(e) => setFilterStatus(e.target.value)}
             >
               <option value="All">All Status</option>
-              {STATUS_OPTIONS.map((s) => <option key={s}>{s}</option>)}
+              {STATUS_OPTIONS.map((s) => (
+                <option key={s}>{s}</option>
+              ))}
             </select>
             <select
               className="px-3 py-2.5 text-sm border border-blue-200 rounded-xl bg-blue-50/40 text-blue-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -305,7 +430,9 @@ export default function EmployeeAdvanceTracker() {
               onChange={(e) => setFilterDept(e.target.value)}
             >
               <option value="All">All Departments</option>
-              {DEPT_OPTIONS.map((d) => <option key={d}>{d}</option>)}
+              {DEPT_OPTIONS.map((d) => (
+                <option key={d}>{d}</option>
+              ))}
             </select>
           </div>
           <div className="flex gap-2">
@@ -325,9 +452,14 @@ export default function EmployeeAdvanceTracker() {
                   className="flex items-center gap-2 px-4 py-2.5 bg-green-600 hover:bg-green-700 text-white rounded-xl text-sm font-semibold shadow transition-all disabled:opacity-60"
                 >
                   {uploading ? (
-                    <span className="flex items-center gap-2"><FileSpreadsheet className="w-4 h-4 animate-pulse" /> Importing…</span>
+                    <span className="flex items-center gap-2">
+                      <FileSpreadsheet className="w-4 h-4 animate-pulse" />{" "}
+                      Importing…
+                    </span>
                   ) : (
-                    <><Upload className="w-4 h-4" /> Import Excel</>
+                    <>
+                      <Upload className="w-4 h-4" /> Import Excel
+                    </>
                   )}
                 </button>
               </>
@@ -345,15 +477,30 @@ export default function EmployeeAdvanceTracker() {
 
         {/* Upload result message */}
         {uploadResult && (
-          <div className={`mt-3 px-4 py-2.5 rounded-xl text-sm font-medium flex items-center justify-between ${
-            uploadResult.message ? "bg-red-50 text-red-700 border border-red-200" : "bg-green-50 text-green-700 border border-green-200"
-          }`}>
+          <div
+            className={`mt-3 px-4 py-2.5 rounded-xl text-sm font-medium flex items-center justify-between ${
+              uploadResult.message
+                ? "bg-red-50 text-red-700 border border-red-200"
+                : "bg-green-50 text-green-700 border border-green-200"
+            }`}
+          >
             <span>
               {uploadResult.message
                 ? uploadResult.message
-                : `✅ ${uploadResult.success} record${uploadResult.success !== 1 ? "s" : ""} imported successfully${uploadResult.skipped > 0 ? `, ${uploadResult.skipped} skipped` : ""}.`}
+                : `✅ ${uploadResult.success} record${
+                    uploadResult.success !== 1 ? "s" : ""
+                  } imported successfully${
+                    uploadResult.skipped > 0
+                      ? `, ${uploadResult.skipped} skipped`
+                      : ""
+                  }.`}
             </span>
-            <button onClick={() => setUploadResult(null)} className="ml-4 opacity-60 hover:opacity-100"><X className="w-4 h-4" /></button>
+            <button
+              onClick={() => setUploadResult(null)}
+              className="ml-4 opacity-60 hover:opacity-100"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         )}
       </div>
@@ -364,8 +511,22 @@ export default function EmployeeAdvanceTracker() {
           <table className="w-full text-sm">
             <thead>
               <tr className="bg-gradient-to-r from-[#1a3a6b] to-[#2563eb]">
-                {["Employee", "Department", "Date", "Amount (LA)", "Interest", "Paid Back", "Pending Due", "Status", "Remarks", "Actions"].map((h) => (
-                  <th key={h} className="px-4 py-3.5 text-left text-white font-semibold text-xs uppercase tracking-wider whitespace-nowrap">
+                {[
+                  "Employee",
+                  "Department",
+                  "Date",
+                  "Amount (LA)",
+                  "Interest",
+                  "Paid Back",
+                  "Pending Due",
+                  "Status",
+                  "Remarks",
+                  "Actions",
+                ].map((h) => (
+                  <th
+                    key={h}
+                    className="px-4 py-3.5 text-left text-white font-semibold text-xs uppercase tracking-wider whitespace-nowrap"
+                  >
                     {h}
                   </th>
                 ))}
@@ -373,12 +534,24 @@ export default function EmployeeAdvanceTracker() {
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan={10} className="text-center py-16 text-blue-400">Loading records…</td></tr>
+                <tr>
+                  <td colSpan={10} className="text-center py-16 text-blue-400">
+                    Loading records…
+                  </td>
+                </tr>
               ) : filtered.length === 0 ? (
-                <tr><td colSpan={10} className="text-center py-16 text-gray-400">No records found</td></tr>
+                <tr>
+                  <td colSpan={10} className="text-center py-16 text-gray-400">
+                    No records found
+                  </td>
+                </tr>
               ) : (
                 filtered.map((r, i) => {
-                  const pendingDue = calcPendingDue(r.advance_amount, r.interest, r.paid_back);
+                  const pendingDue = calcPendingDue(
+                    r.advance_amount,
+                    r.interest,
+                    r.paid_back
+                  );
                   return (
                     <motion.tr
                       key={r.id}
@@ -387,21 +560,43 @@ export default function EmployeeAdvanceTracker() {
                       transition={{ delay: i * 0.03 }}
                       className="border-b border-blue-50 hover:bg-blue-50/40 transition-colors"
                     >
-                      <td className="px-4 py-3.5 font-semibold text-blue-900">{r.employee_name}</td>
-                      <td className="px-4 py-3.5 text-gray-600">{r.department}</td>
-                      <td className="px-4 py-3.5 text-gray-600 whitespace-nowrap">{r.date_of_advance}</td>
-                      <td className="px-4 py-3.5 font-mono text-blue-800 font-semibold">{fmt(r.advance_amount)}</td>
-                      <td className="px-4 py-3.5 font-mono text-orange-600 font-semibold">{fmt(r.interest)}</td>
-                      <td className="px-4 py-3.5 font-mono text-green-700 font-semibold">{fmt(r.paid_back)}</td>
-                      <td className="px-4 py-3.5 font-mono text-red-600 font-bold">{fmt(pendingDue)}</td>
-                      <td className="px-4 py-3.5">
-                        <span className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
-                          r.status === "Closed"          ? "bg-green-100 text-green-700" :
-                          r.status === "Partially Paid"  ? "bg-yellow-100 text-yellow-700" :
-                                                           "bg-red-100 text-red-600"
-                        }`}>{r.status}</span>
+                      <td className="px-4 py-3.5 font-semibold text-blue-900">
+                        {r.employee_name}
                       </td>
-                      <td className="px-4 py-3.5 text-gray-500 max-w-[140px] truncate">{r.remarks}</td>
+                      <td className="px-4 py-3.5 text-gray-600">
+                        {r.department}
+                      </td>
+                      <td className="px-4 py-3.5 text-gray-600 whitespace-nowrap">
+                        {r.date_of_advance}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-blue-800 font-semibold">
+                        {fmt(r.advance_amount)}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-orange-600 font-semibold">
+                        {fmt(r.interest)}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-green-700 font-semibold">
+                        {fmt(r.paid_back)}
+                      </td>
+                      <td className="px-4 py-3.5 font-mono text-red-600 font-bold">
+                        {fmt(pendingDue)}
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <span
+                          className={`px-2.5 py-1 rounded-full text-xs font-semibold ${
+                            r.status === "Closed"
+                              ? "bg-green-100 text-green-700"
+                              : r.status === "Partially Paid"
+                              ? "bg-yellow-100 text-yellow-700"
+                              : "bg-red-100 text-red-600"
+                          }`}
+                        >
+                          {r.status}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3.5 text-gray-500 max-w-[140px] truncate">
+                        {r.remarks}
+                      </td>
                       <td className="px-4 py-3.5">
                         <div className="flex gap-2">
                           {isLocked(r.date_of_advance) && role !== "admin" ? (
@@ -413,12 +608,15 @@ export default function EmployeeAdvanceTracker() {
                               <Lock className="w-3.5 h-3.5" />
                             </button>
                           ) : (
-                            <button onClick={() => openEdit(r)} className="p-1.5 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 transition-colors">
+                            <button
+                              onClick={() => openEdit(r)}
+                              className="p-1.5 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-700 transition-colors"
+                            >
                               <Edit2 className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          {!isIntern && (
-                            isLocked(r.date_of_advance) && role !== "admin" ? (
+                          {!isIntern &&
+                            (isLocked(r.date_of_advance) && role !== "admin" ? (
                               <button
                                 disabled
                                 className="p-1.5 rounded-lg bg-slate-100 text-slate-400 cursor-not-allowed"
@@ -427,11 +625,13 @@ export default function EmployeeAdvanceTracker() {
                                 <Lock className="w-3.5 h-3.5" />
                               </button>
                             ) : (
-                              <button onClick={() => setDeleteId(r.id)} className="p-1.5 rounded-lg bg-red-100 hover:bg-red-200 text-red-600 transition-colors">
+                              <button
+                                onClick={() => setDeleteId(r.id)}
+                                className="p-1.5 rounded-lg bg-red-100 hover:bg-red-200 text-red-600 transition-colors"
+                              >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                            )
-                          )}
+                            ))}
                         </div>
                       </td>
                     </motion.tr>
@@ -457,7 +657,10 @@ export default function EmployeeAdvanceTracker() {
                 <h2 className="text-white font-bold text-lg">
                   {editRecord ? "Edit Advance Record" : "Add Employee Advance"}
                 </h2>
-                <button onClick={() => setShowModal(false)} className="text-white/70 hover:text-white">
+                <button
+                  onClick={() => setShowModal(false)}
+                  className="text-white/70 hover:text-white"
+                >
                   <X className="w-5 h-5" />
                 </button>
               </div>
@@ -465,7 +668,9 @@ export default function EmployeeAdvanceTracker() {
               <div className="p-6 grid grid-cols-2 gap-4">
                 {/* Employee Name */}
                 <div className="col-span-2 sm:col-span-1">
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Employee Name *</label>
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Employee Name *
+                  </label>
                   {employees.length > 0 ? (
                     <select
                       className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -473,13 +678,22 @@ export default function EmployeeAdvanceTracker() {
                       onChange={(e) => handleEmployeeSelect(e.target.value)}
                     >
                       <option value="">Select Employee</option>
-                      {employees.map((e) => <option key={e.name} value={e.name}>{e.name}</option>)}
+                      {employees.map((e) => (
+                        <option key={e.name} value={e.name}>
+                          {e.name}
+                        </option>
+                      ))}
                     </select>
                   ) : (
                     <input
                       className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                       value={form.employee_name}
-                      onChange={(e) => setForm((f) => ({ ...f, employee_name: e.target.value }))}
+                      onChange={(e) =>
+                        setForm((f) => ({
+                          ...f,
+                          employee_name: e.target.value,
+                        }))
+                      }
                       placeholder="Employee name"
                     />
                   )}
@@ -487,77 +701,161 @@ export default function EmployeeAdvanceTracker() {
 
                 {/* Department */}
                 <div>
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Department</label>
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Department
+                  </label>
                   <select
                     className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
                     value={form.department}
-                    onChange={(e) => setForm((f) => ({ ...f, department: e.target.value }))}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, department: e.target.value }))
+                    }
                   >
                     <option value="">Select Dept</option>
-                    {DEPT_OPTIONS.map((d) => <option key={d}>{d}</option>)}
+                    {DEPT_OPTIONS.map((d) => (
+                      <option key={d}>{d}</option>
+                    ))}
                   </select>
                 </div>
 
                 {/* Date */}
                 <div>
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Date of Loan / Advance</label>
-                  <input type="date" className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    value={form.date_of_advance} onChange={(e) => setForm((f) => ({ ...f, date_of_advance: e.target.value }))} />
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Date of Loan / Advance
+                  </label>
+                  <input
+                    type="date"
+                    className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    value={form.date_of_advance}
+                    onChange={(e) =>
+                      setForm((f) => ({
+                        ...f,
+                        date_of_advance: e.target.value,
+                      }))
+                    }
+                  />
                 </div>
 
                 {/* Amount */}
                 <div>
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Amount (LA) *</label>
-                  <input type="number" className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    value={form.advance_amount} onChange={(e) => setForm((f) => ({ ...f, advance_amount: e.target.value }))} placeholder="0.00" />
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Amount (LA) *
+                  </label>
+                  <input
+                    type="number"
+                    className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    value={form.advance_amount}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, advance_amount: e.target.value }))
+                    }
+                    placeholder="0.00"
+                  />
                 </div>
 
                 {/* Interest — manual */}
                 <div>
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Interest (Manual)</label>
-                  <input type="number" className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    value={form.interest} onChange={(e) => setForm((f) => ({ ...f, interest: e.target.value }))} placeholder="0.00" />
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Interest (Manual)
+                  </label>
+                  <input
+                    type="number"
+                    className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    value={form.interest}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, interest: e.target.value }))
+                    }
+                    placeholder="0.00"
+                  />
                 </div>
 
                 {/* Paid Back */}
                 <div>
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Paid Back</label>
-                  <input type="number" className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    value={form.paid_back} onChange={(e) => setForm((f) => ({ ...f, paid_back: e.target.value }))} placeholder="0.00" />
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Paid Back
+                  </label>
+                  <input
+                    type="number"
+                    className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    value={form.paid_back}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, paid_back: e.target.value }))
+                    }
+                    placeholder="0.00"
+                  />
                 </div>
 
                 {/* Pending Due — AUTO */}
                 <div>
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Pending Due (Auto)</label>
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Pending Due (Auto)
+                  </label>
                   <div className="px-3 py-2.5 bg-red-50 border border-red-200 rounded-xl text-sm font-bold text-red-600">
                     {fmt(livePending)}
                   </div>
-                  <p className="text-xs text-gray-400 mt-1">= Amount + Interest − Paid Back</p>
+                  <p className="text-xs text-gray-400 mt-1">
+                    = Amount + Interest − Paid Back
+                  </p>
                 </div>
 
                 {/* Status */}
                 <div>
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Status</label>
-                  <select className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-                    value={form.status} onChange={(e) => setForm((f) => ({ ...f, status: e.target.value }))}>
-                    {STATUS_OPTIONS.map((s) => <option key={s}>{s}</option>)}
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Status
+                  </label>
+                  <select
+                    className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    value={form.status}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, status: e.target.value }))
+                    }
+                  >
+                    {STATUS_OPTIONS.map((s) => (
+                      <option key={s}>{s}</option>
+                    ))}
                   </select>
                 </div>
 
                 {/* Remarks */}
                 <div className="col-span-2">
-                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">Remarks</label>
-                  <textarea className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
-                    rows={2} value={form.remarks} onChange={(e) => setForm((f) => ({ ...f, remarks: e.target.value }))} placeholder="Optional notes…" />
+                  <label className="block text-xs font-semibold text-blue-800 mb-1.5 uppercase tracking-wide">
+                    Remarks
+                  </label>
+                  <textarea
+                    className="w-full px-3 py-2.5 border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-none"
+                    rows={2}
+                    value={form.remarks}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, remarks: e.target.value }))
+                    }
+                    placeholder="Optional notes…"
+                  />
                 </div>
               </div>
 
               <div className="px-6 pb-6 flex justify-end gap-3">
-                <button onClick={() => setShowModal(false)} className="px-5 py-2.5 rounded-xl border border-gray-200 text-gray-600 text-sm font-semibold hover:bg-gray-50">Cancel</button>
-                <button onClick={handleSave} disabled={saving || isIntern} className={`px-6 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2 shadow hover:shadow-md disabled:opacity-60 ${
-                  isIntern ? "bg-gray-300 text-gray-600 cursor-not-allowed" : "bg-gradient-to-r from-blue-700 to-blue-500 text-white"
-                }`}>
-                  <Save className="w-4 h-4" /> {saving ? "Saving…" : isIntern ? "View Only" : editRecord ? "Update" : "Save"}
+                <button
+                  onClick={() => setShowModal(false)}
+                  className="px-5 py-2.5 rounded-xl border border-gray-200 text-gray-600 text-sm font-semibold hover:bg-gray-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleSave}
+                  disabled={saving || isIntern}
+                  className={`px-6 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2 shadow hover:shadow-md disabled:opacity-60 ${
+                    isIntern
+                      ? "bg-gray-300 text-gray-600 cursor-not-allowed"
+                      : "bg-gradient-to-r from-blue-700 to-blue-500 text-white"
+                  }`}
+                >
+                  <Save className="w-4 h-4" />{" "}
+                  {saving
+                    ? "Saving…"
+                    : isIntern
+                    ? "View Only"
+                    : editRecord
+                    ? "Update"
+                    : "Save"}
                 </button>
               </div>
             </motion.div>
@@ -569,16 +867,36 @@ export default function EmployeeAdvanceTracker() {
       <AnimatePresence>
         {deleteId && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
-            <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }}
-              className="bg-white rounded-2xl shadow-2xl p-8 max-w-sm w-full mx-4 text-center">
+            <motion.div
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="bg-white rounded-2xl shadow-2xl p-8 max-w-sm w-full mx-4 text-center"
+            >
               <div className="w-14 h-14 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-4">
                 <Trash2 className="w-7 h-7 text-red-600" />
               </div>
-              <h3 className="text-lg font-bold text-gray-900 mb-2">Delete Record?</h3>
-              <p className="text-gray-500 text-sm mb-6">This action cannot be undone.</p>
+              <h3 className="text-lg font-bold text-gray-900 mb-2">
+                Delete Record?
+              </h3>
+              <p className="text-gray-500 text-sm mb-6">
+                {records.find((r) => r.id === deleteId)?.source_payout_id
+                  ? "This advance came from an Employee Expense payout. Deleting it will also delete that payout and its bank entry. This cannot be undone."
+                  : "This action cannot be undone."}
+              </p>
               <div className="flex gap-3 justify-center">
-                <button onClick={() => setDeleteId(null)} className="px-5 py-2.5 border border-gray-200 rounded-xl text-sm font-semibold">Cancel</button>
-                <button onClick={() => handleDelete(deleteId)} className="px-5 py-2.5 bg-red-600 text-white rounded-xl text-sm font-semibold">Delete</button>
+                <button
+                  onClick={() => setDeleteId(null)}
+                  className="px-5 py-2.5 border border-gray-200 rounded-xl text-sm font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={() => handleDelete(deleteId)}
+                  className="px-5 py-2.5 bg-red-600 text-white rounded-xl text-sm font-semibold"
+                >
+                  Delete
+                </button>
               </div>
             </motion.div>
           </div>

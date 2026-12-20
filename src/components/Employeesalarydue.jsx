@@ -54,6 +54,90 @@ const toMonthDate = (ym) => {
 
 const ITEMS_PER_PAGE = 15;
 
+// ─── STEP 1: Excel parsing helpers ────────────────────────────────────────────
+
+// Convert Excel column headings into a consistent format.
+const normalizeHeader = (value) =>
+  String(value ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+
+// Safely convert Excel month values into YYYY-MM-01.
+const normalizeDueMonth = (value) => {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+
+  // Excel date serial number
+  if (typeof value === "number") {
+    const parsed = XLSX.SSF.parse_date_code(value);
+    if (!parsed || !parsed.y || !parsed.m) return null;
+
+    return `${parsed.y}-${String(parsed.m).padStart(2, "0")}-01`;
+  }
+
+  // JavaScript Date object
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(
+      2,
+      "0"
+    )}-01`;
+  }
+
+  const str = String(value).trim();
+  if (!str) return null;
+
+  // YYYY-MM or YYYY-MM-DD
+  let match = str.match(/^(\d{4})[-/](\d{1,2})(?:[-/]\d{1,2})?$/);
+
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+
+    if (month < 1 || month > 12) return null;
+
+    return `${year}-${String(month).padStart(2, "0")}-01`;
+  }
+
+  // MM/YYYY
+  match = str.match(/^(\d{1,2})[-/](\d{4})$/);
+
+  if (match) {
+    const month = Number(match[1]);
+    const year = Number(match[2]);
+
+    if (month < 1 || month > 12) return null;
+
+    return `${year}-${String(month).padStart(2, "0")}-01`;
+  }
+
+  // Month names such as November 2026
+  const parsedDate = new Date(str);
+
+  if (!isNaN(parsedDate.getTime())) {
+    return `${parsedDate.getFullYear()}-${String(
+      parsedDate.getMonth() + 1
+    ).padStart(2, "0")}-01`;
+  }
+
+  return null;
+};
+
+// Convert salary values safely.
+const normalizeSalary = (value) => {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : NaN;
+  }
+
+  const cleaned = String(value ?? "")
+    .replace(/[₹,\s]/g, "")
+    .trim();
+
+  if (!cleaned) return NaN;
+
+  return Number(cleaned);
+};
+
 // ─── Toast ────────────────────────────────────────────────────────────────────
 const Toast = ({ toast }) => (
   <AnimatePresence>
@@ -624,85 +708,206 @@ export default function EmployeeSalaryDue({ onBack }) {
     XLSX.writeFile(wb, `Salary_Due_${monthFilter}.xlsx`);
   };
 
-  // ── Bulk Excel upload ─────────────────────────────────────────────────────────
+  // ── STEP 2: Bulk Excel upload (robust version) ────────────────────────────────
   const handleExcel = async (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    if (excelRef.current) excelRef.current.value = "";
-    setBulkLoading(true);
-    try {
-      const buf = await file.arrayBuffer();
-      const wb = XLSX.read(buf, { type: "array" });
-      const ws = wb.Sheets[wb.SheetNames[0]];
-      const rawRows = XLSX.utils.sheet_to_json(ws, { raw: true, defval: "" });
+    const file = e.target.files?.[0];
 
-      let added = 0;
+    if (!file) return;
+
+    // Reset file input so the same file can be uploaded again.
+    if (excelRef.current) {
+      excelRef.current.value = "";
+    }
+
+    setBulkLoading(true);
+
+    try {
+      // 1. Read workbook
+      const buffer = await file.arrayBuffer();
+
+      const workbook = XLSX.read(buffer, {
+        type: "array",
+        cellDates: true,
+      });
+
+      if (!workbook.SheetNames.length) {
+        throw new Error("Excel file contains no worksheets.");
+      }
+
+      const worksheet = workbook.Sheets[workbook.SheetNames[0]];
+
+      // Read as arrays instead of objects to avoid header parsing issues.
+      const sheetRows = XLSX.utils.sheet_to_json(worksheet, {
+        header: 1,
+        raw: true,
+        defval: "",
+        blankrows: false,
+      });
+
+      if (sheetRows.length < 2) {
+        throw new Error("No employee records found in the Excel file.");
+      }
+
+      // 2. Identify columns using flexible header matching.
+      const headers = sheetRows[0].map(normalizeHeader);
+
+      const findColumn = (aliases) =>
+        headers.findIndex((header) => aliases.includes(header));
+
+      const empIndex = findColumn(["empcode", "employeecode", "employeeid"]);
+
+      const monthIndex = findColumn([
+        "duemonthyyyymm",
+        "duemonth",
+        "month",
+        "salarymonth",
+      ]);
+
+      const salaryIndex = findColumn(["salarydue", "salary", "amount"]);
+
+      const remarksIndex = findColumn(["remarks", "remark", "description"]);
+
+      const missingColumns = [];
+
+      if (empIndex === -1) missingColumns.push("emp_code");
+      if (monthIndex === -1) missingColumns.push("due_month");
+      if (salaryIndex === -1) missingColumns.push("salary_due");
+
+      if (missingColumns.length) {
+        throw new Error(
+          `Missing required Excel columns: ${missingColumns.join(", ")}. ` +
+            "Please download the latest Salary Due template."
+        );
+      }
+
+      // 3. Validate all rows before processing.
+      const validRows = [];
       const failedRows = [];
 
-      for (let i = 0; i < rawRows.length; i++) {
-        const r = rawRows[i];
-        const rowNum = i + 2;
+      for (let i = 1; i < sheetRows.length; i++) {
+        const row = sheetRows[i] || [];
+        const rowNum = i + 1;
 
-        // Normalise column names (case-insensitive)
-        const norm = {};
-        Object.entries(r).forEach(([k, v]) => {
-          norm[k.toLowerCase().replace(/[^a-z0-9]/g, "_")] = v;
-        });
+        const empCode = String(row[empIndex] ?? "").trim();
+        const monthRaw = row[monthIndex];
+        const salaryRaw = row[salaryIndex];
 
-        const emp_code = String(norm.emp_code || "").trim();
-        const monthRaw = String(
-          norm.due_month_yyyy_mm_ || norm.due_month || norm.month || ""
-        ).trim();
-        const salaryRaw = norm.salary_due ?? norm.salary ?? "";
-        const remarks = String(norm.remarks || "").trim();
+        const remarksRaw = remarksIndex >= 0 ? row[remarksIndex] : "";
 
-        if (!emp_code) {
-          failedRows.push({ row: rowNum, error: "emp_code is empty" });
-          continue;
-        }
-        if (!monthRaw) {
-          failedRows.push({ row: rowNum, error: "due_month is empty" });
-          continue;
-        }
-        if (salaryRaw === "") {
-          failedRows.push({ row: rowNum, error: "salary_due is empty" });
-          continue;
-        }
+        const remarks =
+          typeof remarksRaw === "string" && !remarksRaw.trim().startsWith("=")
+            ? remarksRaw.trim()
+            : "";
 
-        const salary_due = parseFloat(salaryRaw);
-        if (isNaN(salary_due)) {
+        // Skip completely empty Excel rows.
+        const hasAnyValue = row.some(
+          (value) => String(value ?? "").trim() !== ""
+        );
+
+        if (!hasAnyValue) continue;
+
+        if (!empCode) {
           failedRows.push({
             row: rowNum,
-            error: `salary_due "${salaryRaw}" is not a number`,
+            error: "Employee code is empty.",
           });
           continue;
         }
 
-        // due_month: accept "2026-06" or "2026-06-01"
-        const due_month = monthRaw.length === 7 ? monthRaw + "-01" : monthRaw;
+        // Normalize month.
+        const dueMonth = normalizeDueMonth(monthRaw);
 
+        if (!dueMonth) {
+          failedRows.push({
+            row: rowNum,
+            error: `Invalid or empty month: "${monthRaw}". Use YYYY-MM, e.g. 2026-11.`,
+          });
+          continue;
+        }
+
+        // Normalize salary.
+        const salaryDue = normalizeSalary(salaryRaw);
+
+        if (!Number.isFinite(salaryDue) || salaryDue < 0) {
+          failedRows.push({
+            row: rowNum,
+            error: `Invalid salary amount: "${salaryRaw}".`,
+          });
+          continue;
+        }
+
+        validRows.push({
+          row: rowNum,
+          emp_code: empCode,
+          due_month: dueMonth,
+          salary_due: salaryDue,
+          remarks,
+        });
+      }
+
+      if (!validRows.length) {
+        setBulkResult({
+          added: 0,
+          failed: failedRows.length,
+          failedRows,
+        });
+        return;
+      }
+
+      // 4. Save valid records using the existing database RPC.
+      let added = 0;
+      const successfulMonths = new Set();
+
+      for (const record of validRows) {
         try {
-          const { error: rpcErr } = await supabase.rpc(
+          const { error: rpcError } = await supabase.rpc(
             "upsert_employee_salary_due",
             {
-              p_emp_code: emp_code,
-              p_due_month: due_month,
-              p_salary_due: salary_due,
-              p_remarks: remarks || null,
+              p_emp_code: record.emp_code,
+              p_due_month: record.due_month,
+              p_salary_due: record.salary_due,
+              p_remarks: record.remarks || null,
               p_user_email: user?.email || null,
             }
           );
-          if (rpcErr) throw rpcErr;
+
+          if (rpcError) throw rpcError;
+
           added++;
-        } catch (err) {
-          failedRows.push({ row: rowNum, error: err.message });
+          successfulMonths.add(record.due_month.slice(0, 7));
+        } catch (error) {
+          failedRows.push({
+            row: record.row,
+            error: error.message || "Database save failed.",
+          });
         }
       }
 
-      setBulkResult({ added, failed: failedRows.length, failedRows });
-      fetchData();
-    } catch (err) {
-      showToast("Failed to process Excel: " + err.message, "error");
+      // 5. Automatically display the uploaded month.
+      if (successfulMonths.size > 0) {
+        const latestUploadedMonth = [...successfulMonths].sort().at(-1);
+
+        if (latestUploadedMonth !== monthFilter) {
+          // The existing useEffect will fetch the newly selected month.
+          setMonthFilter(latestUploadedMonth);
+        } else {
+          // If the same month is already selected, refresh manually.
+          await fetchData();
+        }
+
+        showToast(
+          `${added} salary record(s) uploaded. Showing ${latestUploadedMonth}.`
+        );
+      }
+
+      // 6. Show upload results.
+      setBulkResult({
+        added,
+        failed: failedRows.length,
+        failedRows,
+      });
+    } catch (error) {
+      showToast("Excel upload failed: " + error.message, "error");
     } finally {
       setBulkLoading(false);
     }
@@ -714,9 +919,15 @@ export default function EmployeeSalaryDue({ onBack }) {
     const now = new Date();
     for (let i = 0; i < 42; i++) {
       const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-      const val = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+      const val = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(
+        2,
+        "0"
+      )}`;
       // Use val directly to avoid UTC timezone shift (IST is +5:30)
-      const label = d.toLocaleDateString("en-IN", { month: "short", year: "numeric" });
+      const label = d.toLocaleDateString("en-IN", {
+        month: "short",
+        year: "numeric",
+      });
       opts.push({ val, label });
     }
     return opts;
