@@ -723,8 +723,6 @@ const ConfirmModal = ({ modal, onConfirm, onCancel }) => {
 };
 
 // ─── OS PAYOUT DUPLICATE DETECTION ────────────────────────────────────────────
-// A payout is treated as a possible duplicate when invoice, bank, payment date
-// and amount are all identical. (If there is no invoice, client is used instead.)
 const osDupKey = (r) =>
   [
     r.invoice_id ? `inv:${r.invoice_id}` : `cli:${r.client_id || ""}`,
@@ -733,9 +731,6 @@ const osDupKey = (r) =>
     (Number(r.amount_paid) || 0).toFixed(2),
   ].join("|");
 
-// rows: [{ invoice_id, client_id, bank_id, payment_date, amount_paid }]
-// returns: { [osDupKey]: [{ payout_ref_no, entry_type, created_at }] }
-// Fails open (returns {}) on a query error — the DB trigger is the backstop.
 const findExistingOsDuplicates = async (rows) => {
   const found = {};
   try {
@@ -779,17 +774,12 @@ const findExistingOsDuplicates = async (rows) => {
 };
 
 // ─── BANK NAME MATCHING + EMPLOYEE UPLOAD DUPLICATE DETECTION ────────────────
-// Bank names are compared ignoring spaces, case and punctuation, so
-// "IDFC Bank (VGPL)2007" matches "IDFC Bank (VGPL) 2007".
 const normBank = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 
-// Resolve bank id from a bulk row.
-// - If the file typed a bank name, it MUST match the bank master (no silent fallback).
-// - If the file left it blank, fall back to the employee master's bank.
 const resolveBankId = (row, emp, bankMap) => {
   const typed = normBank(row.bank_name);
-  if (typed) return bankMap[typed] || null;            // typed name must match
-  return emp?.bank_master?.id || emp?.bank_id || null; // blank → employee master bank
+  if (typed) return bankMap[typed] || null;
+  return emp?.bank_master?.id || emp?.bank_id || null;
 };
 
 const monthKey = (v) => {
@@ -804,7 +794,6 @@ const empDupKey = (r) =>
     (Number(r.payment_amount) || 0).toFixed(2),
   ].join("|");
 
-// Was a file with the same name, row count and total already uploaded?
 const findSameFileBatches = async (fileName, count, total) => {
   try {
     const { data, error } = await supabase
@@ -821,7 +810,6 @@ const findSameFileBatches = async (fileName, count, total) => {
   }
 };
 
-// Existing payouts of the same employee + month + pay head + amount (any date, any batch)
 const findExistingEmployeeDuplicates = async (rows) => {
   const found = {};
   try {
@@ -878,14 +866,14 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
   const [selectedOption, setSelectedOption] = useState(null);
   const [loading, setLoading] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [savedRef, setSavedRef] = useState(null);   // ← ADDED (Step 1)
+  const [savedRef, setSavedRef] = useState(null);
   const [errors, setErrors] = useState({});
 
   const [showViewPage, setShowViewPage] = useState(false);
   const [showOsRecords, setShowOsRecords] = useState(false);
   const [osOutstanding, setOsOutstanding] = useState(null);
   const [osOutstandingLoading, setOsOutstandingLoading] = useState(false);
-  const [confirmModal, setConfirmModal] = useState(null); // { type, message, onConfirm, onCancel }
+  const [confirmModal, setConfirmModal] = useState(null);
 
   const [entities, setEntities] = useState([]);
   const [departments, setDepartments] = useState([]);
@@ -904,7 +892,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
   const pendingValidRows = useRef([]);
   const pendingMasterData = useRef({});
 
-  // OS bulk upload states
   const [osBulkLoading, setOsBulkLoading] = useState(false);
   const [osBulkResult, setOsBulkResult] = useState(null);
   const osExcelFileRef = useRef(null);
@@ -979,7 +966,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         .from("designation_master")
         .select("id, designation_name")
         .order("designation_name"),
-        supabase
+      supabase
         .from("employee_master")
         .select(
           "*, designation_master(designation_name), entity_master(entity_name), departments_master(dept_name), bank_master(bank_name)"
@@ -1064,7 +1051,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     if (!isOpen) {
       setSelectedOption(null);
       setSaved(false);
-      setSavedRef(null);        // ← ADDED (Step 2)
+      setSavedRef(null);
       setErrors({});
       setBulkMismatch(null);
       setBulkResult(null);
@@ -1114,7 +1101,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     }
   }, [isOpen]);
 
-  // ─── Fetch OS Outstanding ─────────────────────────────────────────────────
   const fetchOsOutstanding = async (invoiceId) => {
     if (!invoiceId) {
       setOsOutstanding(null);
@@ -1219,7 +1205,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
   };
 
   // ══════════════════════════════════════════════════════════════
-  // BULK UPLOAD — FIXED: Fetch all & filter locally to avoid URI too long
+  // BULK UPLOAD
   // ══════════════════════════════════════════════════════════════
   const handleExcelFileSelected = async (e) => {
     const file = e.target.files[0];
@@ -1251,7 +1237,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         return;
       }
 
-      // Build a Set of normalized (uppercase) emp codes from Excel
       const excelCodes = [
         ...new Set(
           normalizedRows
@@ -1264,23 +1249,19 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         ),
       ];
 
-      // Create a Set for fast lookup
       const excelSet = new Set(excelCodes);
 
-      // FIX: Fetch ALL employee_master records (no .in() filter)
       const { data: empMasterRows, error: empMasterError } = await supabase
         .from("employee_master")
         .select(
           "emp_code, employee_name, entity_master(entity_name), departments_master(dept_name), bank_master(bank_name, id), bank_id"
         );
 
-      // FIX: Fetch ALL internal_team records (no .in() filter)
       const { data: internalTeamRows, error: internalTeamError } =
         await supabase
           .from("internal_team")
           .select("emp_code, name, entity, department, designation, status");
 
-      // Debug logs
       console.log("Excel unique codes:", excelCodes.length);
       console.log("employee_master total:", empMasterRows?.length || 0);
       console.log("internal_team total:", internalTeamRows?.length || 0);
@@ -1288,7 +1269,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       if (internalTeamError)
         console.error("internalTeamError:", internalTeamError);
 
-      // FIX: Filter locally instead of using .in()
       const filteredEmpMaster = (empMasterRows || []).filter((r) =>
         excelSet.has(String(r.emp_code).trim().toUpperCase())
       );
@@ -1299,13 +1279,11 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       console.log("Matched employee_master:", filteredEmpMaster.length);
       console.log("Matched internal_team:", filteredInternalTeam.length);
 
-      // Build empMap with normalized uppercase keys
       const empMap = {};
       filteredEmpMaster.forEach((r) => {
         empMap[String(r.emp_code).trim().toUpperCase()] = {
           source: "employee_master",
           ...r,
-          // Ensure bank_id is populated from relation if direct column is null
           bank_id: r.bank_id || r.bank_master?.id || null,
         };
       });
@@ -1356,7 +1334,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       });
       pendingValidRows.current = validRows;
 
-      // Store file.name in bulkMismatch state
       if (mismatchRows.length > 0) {
         setBulkMismatch({
           matched: validRows.length,
@@ -1407,9 +1384,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     let added = 0;
     const failedDetails = [];
 
-    // ══════════════════════════════════════════════════════════════
-    // CHECK 1 — was this same file already uploaded?
-    // ══════════════════════════════════════════════════════════════
     {
       const fileTotal = Number(
         validRows.reduce((s, r) => s + (parseFloat(r.payment_amount) || 0), 0).toFixed(2)
@@ -1469,10 +1443,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       }
     }
 
-    // ══════════════════════════════════════════════════════════════
-    // CHECK 2 — same employee + month + pay head + amount already paid?
-    //           (any date, any batch) and repeats inside the file
-    // ══════════════════════════════════════════════════════════════
     {
       const monthOf = (r) => monthKey(r.month_of_pay) || monthKey(r.date_of_pay);
       const dbDups = await findExistingEmployeeDuplicates(
@@ -1489,7 +1459,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       validRows.forEach((r) => {
         const mk = monthOf(r);
         if (!mk) {
-          keep.push(r); // no month -> cannot check
+          keep.push(r);
           return;
         }
         const k = empDupKey({
@@ -1582,10 +1552,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       }
     }
 
-    // ══════════════════════════════════════════════════════════════
-    // CHECK 3 — resolve bank per row. Rows that cannot resolve a bank
-    //           are SKIPPED (never uploaded without a bank).
-    // ══════════════════════════════════════════════════════════════
     {
       const withBank = [];
       const noBankSkipped = [];
@@ -1626,11 +1592,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       }
     }
 
-    // ══════════════════════════════════════════════════════════════
-    // BANK BALANCE CHECK FOR BULK UPLOAD
-    // ══════════════════════════════════════════════════════════════
-
-    // Build a map of bank_id → total payment amount
     const bankPaymentMap = {};
     const rowsWithoutBank = [];
 
@@ -1650,15 +1611,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       }
     }
 
-    // Log for debugging
-    console.log("Bulk upload bank check:", {
-      totalRows: validRows.length,
-      rowsWithBank: Object.keys(bankPaymentMap).length,
-      rowsWithoutBank: rowsWithoutBank.length,
-      bankPaymentMap: bankPaymentMap,
-    });
-
-    // Check each bank's balance
     for (const [bankId, totalPayment] of Object.entries(bankPaymentMap)) {
       try {
         const { data: bank, error: bankErr } = await supabase
@@ -1671,7 +1623,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           console.error("Bank fetch error for", bankId, bankErr);
           continue;
         }
-
         if (!bank) {
           console.warn("Bank not found for ID:", bankId);
           continue;
@@ -1695,14 +1646,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         }, 0);
         const currentBalance = opening + movement;
 
-        console.log(`Bank ${bank.bank_name} balance check:`, {
-          opening,
-          movement,
-          currentBalance,
-          totalPayment,
-          exceeds: totalPayment > currentBalance,
-        });
-
         if (totalPayment > currentBalance) {
           const shortfall = totalPayment - currentBalance;
           setBulkLoading(false);
@@ -1712,16 +1655,8 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
               setConfirmModal({
                 type: "bank",
                 rows: [
-                  {
-                    label: "Upload Type",
-                    value: "Bulk Upload",
-                    color: "text-gray-800",
-                  },
-                  {
-                    label: "Bank",
-                    value: bank.bank_name || "Bank",
-                    color: "text-gray-800",
-                  },
+                  { label: "Upload Type", value: "Bulk Upload", color: "text-gray-800" },
+                  { label: "Bank", value: bank.bank_name || "Bank", color: "text-gray-800" },
                   { divider: true },
                   {
                     label: "Current Balance",
@@ -1755,7 +1690,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           } catch (e) {
             if (e === "user_cancelled") {
               setBulkLoading(false);
-              return; // Abort upload
+              return;
             }
             throw e;
           }
@@ -1763,11 +1698,9 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         }
       } catch (err) {
         console.error("Bank balance check failed for bank", bankId, ":", err.message || err);
-        // Continue with upload even if check fails (non-blocking)
       }
     }
 
-    // ── Generate batch code and create batch record (only after all checks pass) ──
     const now = new Date();
     const dd = String(now.getDate()).padStart(2, "0");
     const mm = String(now.getMonth() + 1).padStart(2, "0");
@@ -1831,7 +1764,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         if (!dateOfPay)
           throw new Error("Invalid date_of_pay: " + row.date_of_pay);
 
-        // Added batch columns to payload
         const payload = {
           emp_code: String(row.emp_code).trim(),
           employee_name:
@@ -2083,7 +2015,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           _invoice: invoice,
           _bankId: bankId,
           _bankName: bankMap[bankName]?.bank_name || row.bank_name || "",
-          _bankNameRaw: bankName, // store for debug
+          _bankNameRaw: bankName,
         });
       }
 
@@ -2118,9 +2050,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         }
       }
 
-      // ══════════════════════════════════════════════════════════════
-      // DUPLICATE CHECK FOR OS BULK UPLOAD (vs database + within the file)
-      // ══════════════════════════════════════════════════════════════
       const osSkippedDetails = [];
       {
         const keyRows = validRows.map((r) => ({
@@ -2236,9 +2165,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         }
       }
 
-      // ══════════════════════════════════════════════════════════════
-      // WARN: rows whose bank cannot be found (no bank = no bank debit!)
-      // ══════════════════════════════════════════════════════════════
       {
         const osNoBank = validRows.filter((r) => !r._bankId);
         if (osNoBank.length > 0) {
@@ -2280,7 +2206,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         }
       }
 
-      // Group total payment amount by bank_id
       const osBankPaymentMap = {};
       const osRowsWithoutBank = [];
 
@@ -2300,15 +2225,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         }
       }
 
-      // Debug log
-      console.log("OS bulk upload bank check:", {
-        totalRows: validRows.length,
-        rowsWithBank: Object.keys(osBankPaymentMap).length,
-        rowsWithoutBank: osRowsWithoutBank.length,
-        osBankPaymentMap: osBankPaymentMap,
-      });
-
-      // Check each bank's balance
       for (const [bankId, totalPayment] of Object.entries(osBankPaymentMap)) {
         try {
           const { data: bank, error: bankErr } = await supabase
@@ -2317,15 +2233,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
             .eq("id", bankId)
             .maybeSingle();
 
-          if (bankErr) {
-            console.error("Bank fetch error for", bankId, bankErr);
-            continue;
-          }
-
-          if (!bank) {
-            console.warn("Bank not found for ID:", bankId);
-            continue;
-          }
+          if (bankErr || !bank) continue;
 
           const { data: entries, error: entriesErr } = await supabase
             .from("bank_entries")
@@ -2333,10 +2241,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
             .eq("bank_id", bankId)
             .eq("is_deleted", false);
 
-          if (entriesErr) {
-            console.error("Bank entries fetch error for", bankId, entriesErr);
-            continue;
-          }
+          if (entriesErr) continue;
 
           const opening = Number(bank.opening_balance || 0);
           const movement = (entries || []).reduce((sum, e) => {
@@ -2345,33 +2250,16 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           }, 0);
           const currentBalance = opening + movement;
 
-          console.log(`OS Bank ${bank.bank_name} balance check:`, {
-            opening,
-            movement,
-            currentBalance,
-            totalPayment,
-            exceeds: totalPayment > currentBalance,
-          });
-
           if (totalPayment > currentBalance) {
             const shortfall = totalPayment - currentBalance;
             setOsBulkLoading(false);
-
             try {
               await new Promise((resolve, reject) => {
                 setConfirmModal({
                   type: "bank",
                   rows: [
-                    {
-                      label: "Upload Type",
-                      value: "OS Bulk Upload",
-                      color: "text-gray-800",
-                    },
-                    {
-                      label: "Bank",
-                      value: bank.bank_name || "Bank",
-                      color: "text-gray-800",
-                    },
+                    { label: "Upload Type", value: "OS Bulk Upload", color: "text-gray-800" },
+                    { label: "Bank", value: bank.bank_name || "Bank", color: "text-gray-800" },
                     { divider: true },
                     {
                       label: "Current Balance",
@@ -2405,7 +2293,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
             } catch (e) {
               if (e === "user_cancelled") {
                 setOsBulkLoading(false);
-                return; // Abort upload
+                return;
               }
               throw e;
             }
@@ -2413,7 +2301,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           }
         } catch (err) {
           console.error("OS bank balance check failed for bank", bankId, ":", err.message || err);
-          // Continue with upload even if check fails (non-blocking)
         }
       }
 
@@ -2430,7 +2317,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     if (!validateInternal()) return;
     setLoading(true);
     try {
-      // Non-blocking bank balance warning
       if (intForm.bankId && (parseFloat(intForm.paymentAmount) || 0) > 0) {
         try {
           const { data: bank } = await supabase
@@ -2573,7 +2459,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       if (osForm.invoiceAvailable === "Yes") {
         const inv = invoices.find((i) => i.id === osForm.invoiceId);
 
-        // ── Hard block: Amount Paid cannot exceed OS Amt Difference ──
         if (inv?.net_in_hand > 0) {
           const { data: existingPayouts } = await supabase
             .from("os_payouts")
@@ -2605,9 +2490,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                   rows: [
                     {
                       label: "Invoice Net in Hand",
-                      value: `₹${Number(inv.net_in_hand).toLocaleString(
-                        "en-IN"
-                      )}`,
+                      value: `₹${Number(inv.net_in_hand).toLocaleString("en-IN")}`,
                       color: "text-gray-800",
                     },
                     {
@@ -2650,9 +2533,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
               if (e === "user_cancelled") {
                 setErrors((p) => ({
                   ...p,
-                  amountPaid: `⛔ Exceeds OS Amt Difference. Max allowed: ₹${remaining.toLocaleString(
-                    "en-IN"
-                  )} — You entered: ₹${thisAmount.toLocaleString("en-IN")}`,
+                  amountPaid: `⛔ Exceeds OS Amt Difference. Max allowed: ₹${remaining.toLocaleString("en-IN")} — You entered: ₹${thisAmount.toLocaleString("en-IN")}`,
                 }));
                 return;
               }
@@ -2709,7 +2590,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         };
       }
 
-      // ── Duplicate check: same invoice + bank + date + amount already saved? ──
       {
         const dupMap = await findExistingOsDuplicates([payload]);
         const dupHits = dupMap[osDupKey(payload)] || [];
@@ -2755,11 +2635,10 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
             throw e;
           }
           setLoading(true);
-          payload.duplicate_override = true; // user knowingly confirmed
+          payload.duplicate_override = true;
         }
       }
 
-      // Non-blocking bank balance warning for OS payout
       try {
         const bankIdForOs = payload.bank_id;
         const osAmt = Number(payload.amount_paid || 0);
@@ -2798,9 +2677,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                     { divider: true },
                     {
                       label: "Current Balance",
-                      value: `₹${Number(currentBalance).toLocaleString(
-                        "en-IN"
-                      )}`,
+                      value: `₹${Number(currentBalance).toLocaleString("en-IN")}`,
                       color: "text-gray-800",
                     },
                     {
@@ -2866,7 +2743,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
 
       setSaved(true);
       if (osForm.invoiceAvailable === "No") {
-        setSavedRef(savedPayout.payout_ref_no); // keep modal open so the ref can be copied
+        setSavedRef(savedPayout.payout_ref_no);
       } else {
         setTimeout(() => {
           onSaved?.();
@@ -3385,7 +3262,6 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
               />
             </div>
 
-            {/* ── OS Outstanding Banner ── */}
             {osOutstandingLoading && (
               <div className="flex items-center gap-2 bg-blue-50 border border-blue-100 rounded-xl px-4 py-2.5 text-xs text-blue-600">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -3856,9 +3732,11 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           </div>
           <button
             onClick={saveOS}
-            disabled={loading || saved}
+            disabled={loading || saved || isIntern}
             className={`px-6 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2 min-w-[160px] justify-center transition ${
-              saved
+              isIntern
+                ? "bg-purple-200 text-purple-700 cursor-not-allowed"
+                : saved
                 ? "bg-emerald-500 text-white"
                 : "bg-purple-600 hover:bg-purple-700 text-white disabled:opacity-60"
             }`}
@@ -3882,55 +3760,96 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     );
   })();
 
+  // ─── MAIN MODAL ────────────────────────────────────────────────────────────
   return (
     <>
-      <div className="fixed inset-0 z-[99999] flex items-center justify-center bg-black/60 backdrop-blur-sm">
-        <div
-          className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl mx-4 flex flex-col overflow-hidden"
-          style={{ maxHeight: "92vh" }}
-        >
-          <div className="bg-gradient-to-r from-indigo-600 to-purple-600 px-6 py-4 flex items-center justify-between flex-shrink-0">
-            <div className="flex items-center gap-3">
-              <div className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center">
-                <DollarSign className="w-5 h-5 text-white" />
-              </div>
-              <div>
-                <h3 className="text-white font-bold text-base">
-                  Add Expense / Payout
-                </h3>
-                <p className="text-indigo-200 text-xs">
-                  {selectedOption === "internal"
-                    ? "Internal Employee"
-                    : selectedOption === "os"
-                    ? "3rd Party / OS Payout"
-                    : "Select type to proceed"}
-                </p>
-              </div>
-            </div>
-            <button
-              onClick={onClose}
-              className="w-8 h-8 rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center transition"
+      <AnimatePresence>
+        {isOpen && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[999998] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) onClose();
+            }}
+          >
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl overflow-hidden"
+              style={{ maxHeight: "90vh" }}
             >
-              <X className="w-4 h-4 text-white" />
-            </button>
-          </div>
+              <div className="bg-gradient-to-r from-slate-800 to-slate-900 px-6 py-4 flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-white/15 flex items-center justify-center">
+                    <DollarSign size={18} className="text-white" />
+                  </div>
+                  <div>
+                    <h3 className="text-white font-bold text-base">
+                      Add Expense / Payout
+                    </h3>
+                    <p className="text-slate-400 text-xs">
+                      {selectedOption === "internal"
+                        ? "Internal Employee Payout"
+                        : selectedOption === "os"
+                        ? "3rd Party / OS Payout"
+                        : "Choose payout type"}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {/* View Employee Expense Records — only on Internal page */}
+                  {selectedOption === "internal" && (
+                    <button
+                      onClick={() => setShowViewPage(true)}
+                      className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                      title="View Employee Expense Records"
+                    >
+                      <Eye size={13} />
+                      View Records
+                    </button>
+                  )}
 
-          {!selectedOption ? (
-            <OptionSelection />
-          ) : selectedOption === "internal" ? (
-            internalFormJSX
-          ) : (
-            osFormJSX
-          )}
-        </div>
-      </div>
+                  {/* View OS Payout Records — only on OS page */}
+                  {selectedOption === "os" && (
+                    <button
+                      onClick={() => setShowOsRecords(true)}
+                      className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold flex items-center gap-1.5 transition"
+                      title="View OS Payout Records"
+                    >
+                      <FileText size={13} />
+                      View OS
+                    </button>
+                  )}
+
+                  <button
+                    onClick={onClose}
+                    className="w-8 h-8 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center transition"
+                  >
+                    <X size={14} className="text-white" />
+                  </button>
+                </div>
+              </div>
+
+              {!selectedOption && <OptionSelection />}
+              {selectedOption === "internal" && internalFormJSX}
+              {selectedOption === "os" && osFormJSX}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {bulkMismatch && (
         <MismatchConfirmModal
           matched={bulkMismatch.matched}
           mismatches={bulkMismatch.mismatches}
           onProceed={handleProceedWithMatched}
-          onCancel={() => setBulkMismatch(null)}
+          onCancel={() => {
+            setBulkMismatch(null);
+            pendingValidRows.current = [];
+          }}
         />
       )}
 
@@ -3939,7 +3858,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           result={bulkResult}
           onClose={() => {
             setBulkResult(null);
-            if (bulkResult.added > 0) setShowViewPage(true);
+            onSaved?.();
           }}
         />
       )}
@@ -3949,7 +3868,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
           result={osBulkResult}
           onClose={() => {
             setOsBulkResult(null);
-            if (osBulkResult.added > 0) setShowOsRecords(true);
+            onSaved?.();
           }}
         />
       )}
