@@ -26,10 +26,10 @@ import {
   Upload,
   FileSpreadsheet,
   Package,
-  ChevronDown,
   ChevronRight,
   FolderOpen,
   Lock,
+  CalendarRange,
 } from "lucide-react";
 import supabase from "../lib/supabaseClient";
 
@@ -61,10 +61,6 @@ const BoolPill = ({ value, yesLabel = "YES", noLabel = "NO" }) =>
 const LOCK_DAYS = 45;
 const LOCK_TOOLTIP = "Locked — entries older than 45 days can only be edited by an Admin.";
 
-/**
- * Returns true if the row's payment_date is more than 45 days before today
- * AND the current user is not an admin.
- */
 const isRowLocked = (paymentDate, isAdmin) => {
   if (isAdmin) return false;
   if (!paymentDate) return false;
@@ -73,8 +69,61 @@ const isRowLocked = (paymentDate, isAdmin) => {
   return new Date(paymentDate) < cutoff;
 };
 
-/* ─── Excel Export ─────────────────────────────────────────────────────────── */
-const exportToExcel = (rows) => {
+/* ─── Date Range Helpers ───────────────────────────────────────────────────── */
+const toISODate = (d) => {
+  const dt = new Date(d);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const day = String(dt.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+};
+
+const getPresetRange = (key) => {
+  const now = new Date();
+  switch (key) {
+    case "today":
+      return { from: toISODate(now), to: toISODate(now) };
+    case "week": {
+      const start = new Date(now);
+      start.setDate(start.getDate() - start.getDay());
+      return { from: toISODate(start), to: toISODate(now) };
+    }
+    case "month":
+      return {
+        from: toISODate(new Date(now.getFullYear(), now.getMonth(), 1)),
+        to: toISODate(now),
+      };
+    case "quarter": {
+      const start = new Date(now);
+      start.setDate(start.getDate() - 29);
+      return { from: toISODate(start), to: toISODate(now) };
+    }
+    default:
+      return { from: "", to: "" };
+  }
+};
+
+const inDateRange = (dateValue, fromDate, toDate) => {
+  if (!fromDate && !toDate) return true;
+  if (!dateValue) return false;
+  const d = new Date(dateValue);
+  if (Number.isNaN(d.getTime())) return false;
+  const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  if (fromDate) {
+    const f = new Date(fromDate);
+    f.setHours(0, 0, 0, 0);
+    if (dayStart < f) return false;
+  }
+  if (toDate) {
+    const t = new Date(toDate);
+    t.setHours(23, 59, 59, 999);
+    if (dayStart > t) return false;
+  }
+  return true;
+};
+
+/* ─── Excel Export (filter-aware, All Records) ────────────────────────────── */
+const exportToExcel = (rows, meta = {}) => {
   const wb = XLSX.utils.book_new();
   const totalDue = rows.reduce((s, r) => s + Number(r.due_amount || 0), 0);
   const totalTds = rows.reduce((s, r) => s + Number(r.tds_amount || 0), 0);
@@ -83,20 +132,24 @@ const exportToExcel = (rows) => {
     0
   );
 
+  /* Filter summary block */
+  const summary = [
+    [`Expense Export — ${new Date().toLocaleString("en-IN")}`],
+    [`View: ${meta.viewMode === "bulk" ? "Bulk Uploads" : "All Records"}`],
+  ];
+  if (meta.search) summary.push([`Search: "${meta.search}"`]);
+  if (meta.fromDate || meta.toDate)
+    summary.push([`Date Range: ${meta.fromDate || "—"} → ${meta.toDate || "—"}`]);
+  if (meta.filterBill && meta.filterBill !== "All")
+    summary.push([`Billable: ${meta.filterBill}`]);
+  if (meta.filterCash && meta.filterCash !== "All")
+    summary.push([`Cash: ${meta.filterCash}`]);
+  summary.push([`Records exported: ${rows.length}`], []);
+
   const headers = [
-    "#",
-    "Client",
-    "Entity",
-    "Department",
-    "Pay Head",
-    "Due Amount (₹)",
-    "TDS (₹)",
-    "Transfer (₹)",
-    "Payment Date",
-    "Bank",
-    "Billable",
-    "Cash",
-    "Created At",
+    "#", "Client", "Entity", "Department", "Pay Head",
+    "Due Amount (₹)", "TDS (₹)", "Transfer (₹)", "Payment Date",
+    "Bank", "Billable", "Cash", "Created At",
   ];
   const detail = rows.map((r, i) => [
     i + 1,
@@ -113,35 +166,79 @@ const exportToExcel = (rows) => {
     r.petty_cash ? "Yes" : "No",
     fmtDate(r.created_at),
   ]);
+
   const ws = XLSX.utils.aoa_to_sheet([
+    ...summary,
     headers,
     ...detail,
-    [
-      "",
-      "TOTAL",
-      "",
-      "",
-      "",
-      totalDue,
-      totalTds,
-      totalTransfer,
-      "",
-      "",
-      "",
-      "",
-      "",
-    ],
+    ["", "TOTAL", "", "", "", totalDue, totalTds, totalTransfer, "", "", "", "", ""],
   ]);
   ws["!cols"] = [4, 20, 14, 16, 18, 14, 12, 14, 14, 20, 10, 10, 14].map(
     (w) => ({ wch: w })
   );
+  /* Merge the title row across the sheet */
+  ws["!merges"] = [
+    { s: { r: 0, c: 0 }, e: { r: 0, c: headers.length - 1 } },
+  ];
   XLSX.utils.book_append_sheet(wb, ws, "Expenses");
   XLSX.writeFile(wb, `Expenses_${new Date().toISOString().slice(0, 10)}.xlsx`);
   logExport({
-    action:      EXPORT_ACTIONS.EXCEL,
-    category:    "Expense",
+    action: EXPORT_ACTIONS.EXCEL,
+    category: "Expense",
     description: `Downloaded Expenses Excel (${rows.length} records)`,
-    meta:        { rows: rows.length },
+    meta: { rows: rows.length, filters: meta },
+  });
+};
+
+/* ─── Excel Export: Bulk Uploads view ─────────────────────────────────────── */
+const exportBulkGroupsToExcel = (groups, meta = {}) => {
+  const wb = XLSX.utils.book_new();
+  const totalDue = groups.reduce((s, g) => s + Number(g.total_due || 0), 0);
+  const totalTds = groups.reduce((s, g) => s + Number(g.total_tds || 0), 0);
+  const totalTransfer = groups.reduce(
+    (s, g) => s + Number(g.total_transfer || 0),
+    0
+  );
+
+  const summary = [
+    [`Bulk Uploads Export — ${new Date().toLocaleString("en-IN")}`],
+    [`View: Bulk Uploads`],
+  ];
+  if (meta.search) summary.push([`Search: "${meta.search}"`]);
+  if (meta.fromDate || meta.toDate)
+    summary.push([`Upload Date Range: ${meta.fromDate || "—"} → ${meta.toDate || "—"}`]);
+  summary.push([`Uploads exported: ${groups.length}`], []);
+
+  const headers = [
+    "#", "File Name", "Records", "Due (₹)", "TDS (₹)",
+    "Transfer (₹)", "Uploaded On", "Uploaded By",
+  ];
+  const detail = groups.map((g, i) => [
+    i + 1,
+    g.bulk_upload_file_name || "—",
+    Number(g.record_count || 0),
+    Number(g.total_due || 0),
+    Number(g.total_tds || 0),
+    Number(g.total_transfer || 0),
+    fmtDate(g.bulk_upload_date),
+    g.uploaded_by || "—",
+  ]);
+
+  const ws = XLSX.utils.aoa_to_sheet([
+    ...summary,
+    headers,
+    ...detail,
+    ["", "TOTAL", groups.length, totalDue, totalTds, totalTransfer, "", ""],
+  ]);
+  ws["!cols"] = [4, 32, 10, 14, 12, 14, 14, 22].map((w) => ({ wch: w }));
+  ws["!merges"] = [{ s: { r: 0, c: 0 }, e: { r: 0, c: headers.length - 1 } }];
+  XLSX.utils.book_append_sheet(wb, ws, "Bulk Uploads");
+  XLSX.writeFile(wb, `BulkUploads_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  logExport({
+    action: EXPORT_ACTIONS.EXCEL,
+    category: "Expense",
+    description: `Downloaded Bulk Uploads Excel (${groups.length} uploads)`,
+    meta: { rows: groups.length, filters: meta },
   });
 };
 
@@ -162,15 +259,13 @@ const downloadTemplate = () => {
       "Internal", "", "Verto", "Vendor", "ABC Supplies", "",
       "Admin", "Stationery", "2026-06", "Office supplies",
       "5000", "0", "2026-06-15", "bank", "HDFC Current",
-      "100", "0", "0", "0", "0", "FALSE", "",
-      "", "", "", "Monthly stationery",
+      "100", "0", "0", "0", "0", "FALSE", "", "", "", "", "Monthly stationery",
     ],
     [
       "Client", "Acme Corp", "Verto", "Vendor", "XYZ Services", "",
       "Projects", "Consultant Fee", "2026-06", "Project consulting",
       "25000", "2500", "2026-06-10", "bank", "ICICI Current",
-      "0", "0", "0", "100", "0", "TRUE", "INV-2026-001",
-      "", "", "", "Client project expense",
+      "0", "0", "0", "100", "0", "TRUE", "INV-2026-001", "", "", "", "Client project expense",
     ],
   ];
   const ws = XLSX.utils.aoa_to_sheet([headers, ...sample]);
@@ -237,10 +332,8 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
   const [uploading, setUploading] = useState(false);
   const [errors, setErrors] = useState([]);
   const [toast, setToast] = useState(null);
-  // Employee validation state
   const [empCodeErrors, setEmpCodeErrors] = useState([]);
   const [showEmpErrorModal, setShowEmpErrorModal] = useState(false);
-  // Client validation state
   const [clientNameErrors, setClientNameErrors] = useState([]);
   const [showClientErrorModal, setShowClientErrorModal] = useState(false);
 
@@ -270,9 +363,7 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
         const rows = json.slice(1).filter((r) => r.some((c) => c !== "" && c !== undefined && c !== null));
         const parsed = rows.map((row, idx) => {
           const obj = {};
-          headers.forEach((h, i) => {
-            obj[h] = row[i] !== undefined ? row[i] : "";
-          });
+          headers.forEach((h, i) => { obj[h] = row[i] !== undefined ? row[i] : ""; });
           return { ...obj, _rowIndex: idx + 2 };
         });
         setPreview(parsed);
@@ -292,36 +383,23 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
     setShowClientErrorModal(false);
 
     try {
-      // ── Step A: Validate employee codes ──
-      const empCodesFromRows = preview
-        .map((row) => row.emp_code?.trim())
-        .filter(Boolean);
-
+      const empCodesFromRows = preview.map((row) => row.emp_code?.trim()).filter(Boolean);
       if (empCodesFromRows.length > 0) {
         const { data: validEmployees } = await supabase
-          .from("internal_team")
-          .select("emp_code")
-          .in("emp_code", empCodesFromRows);
-
+          .from("internal_team").select("emp_code").in("emp_code", empCodesFromRows);
         const validCodes = new Set((validEmployees || []).map((e) => e.emp_code?.toLowerCase()));
         const invalidEmpRows = [];
-
         preview.forEach((row, idx) => {
           if (row.emp_code?.trim()) {
             const code = row.emp_code.trim().toLowerCase();
             if (!validCodes.has(code)) {
               invalidEmpRows.push({
-                rowIndex: idx + 2,
-                empCode: row.emp_code.trim(),
-                entity: row.entity,
-                department: row.department,
-                payHead: row.pay_head,
-                dueAmount: row.due_amount,
+                rowIndex: idx + 2, empCode: row.emp_code.trim(), entity: row.entity,
+                department: row.department, payHead: row.pay_head, dueAmount: row.due_amount,
               });
             }
           }
         });
-
         if (invalidEmpRows.length > 0) {
           setEmpCodeErrors(invalidEmpRows);
           setShowEmpErrorModal(true);
@@ -330,36 +408,24 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
         }
       }
 
-      // ── Step B: Validate client names ──
       const clientNamesFromRows = preview
         .filter((row) => String(row.expense_nature || "").toLowerCase() === "client")
-        .map((row) => row.client_name?.trim())
-        .filter(Boolean);
-
+        .map((row) => row.client_name?.trim()).filter(Boolean);
       if (clientNamesFromRows.length > 0) {
-        const { data: validClients } = await supabase
-          .from("clients_master")
-          .select("client_name");
-
+        const { data: validClients } = await supabase.from("clients_master").select("client_name");
         const validClientNames = new Set((validClients || []).map((c) => c.client_name?.toLowerCase()));
         const invalidClientRows = [];
-
         preview.forEach((row, idx) => {
           if (String(row.expense_nature || "").toLowerCase() === "client" && row.client_name?.trim()) {
             const name = row.client_name.trim().toLowerCase();
             if (!validClientNames.has(name)) {
               invalidClientRows.push({
-                rowIndex: idx + 2,
-                clientName: row.client_name.trim(),
-                entity: row.entity,
-                department: row.department,
-                payHead: row.pay_head,
-                dueAmount: row.due_amount,
+                rowIndex: idx + 2, clientName: row.client_name.trim(), entity: row.entity,
+                department: row.department, payHead: row.pay_head, dueAmount: row.due_amount,
               });
             }
           }
         });
-
         if (invalidClientRows.length > 0) {
           setClientNameErrors(invalidClientRows);
           setShowClientErrorModal(true);
@@ -368,57 +434,49 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
         }
       }
 
-      // ── Step C: Proceed with upload ──
       const { data: { user } } = await supabase.auth.getUser();
-
       const rows = preview.map((row) => ({
-        expense_nature:      row.expense_nature || "Internal",
-        client_name:         row.client_name || null,
-        entity:              row.entity,
-        paid_to_type:        row.paid_to_type || "Vendor",
-        vendor_name:         row.vendor_name || null,
-        emp_code:            row.emp_code || null,
-        employee_name:       row.employee_name || null,
-        department:          row.department,
-        pay_head:            row.pay_head,
-        month_of_expense:    row.month_of_expense ? row.month_of_expense + "-01" : null,
+        expense_nature: row.expense_nature || "Internal",
+        client_name: row.client_name || null,
+        entity: row.entity,
+        paid_to_type: row.paid_to_type || "Vendor",
+        vendor_name: row.vendor_name || null,
+        emp_code: row.emp_code || null,
+        employee_name: row.employee_name || null,
+        department: row.department,
+        pay_head: row.pay_head,
+        month_of_expense: row.month_of_expense ? row.month_of_expense + "-01" : null,
         payment_description: row.payment_description || null,
-        due_amount:          parseFloat(row.due_amount) || 0,
-        tds_amount:          parseFloat(row.tds_amount) || 0,
-        payment_date:        row.payment_date,
-        payment_mode:        row.payment_mode || "bank",
-        bank_name:           row.payment_mode?.toLowerCase() === "cash" ? null : (row.bank_name || null),
-        cost_ops:            parseFloat(row.cost_ops) || 0,
-        cost_temp:           parseFloat(row.cost_temp) || 0,
-        cost_recruitment:    parseFloat(row.cost_recruitment) || 0,
-        cost_projects:       parseFloat(row.cost_projects) || 0,
-        cost_others:         parseFloat(row.cost_others) || 0,
-        is_billable:         String(row.is_billable).toLowerCase() === "true" || row.is_billable === true,
-        invoice_number:      row.invoice_number || null,
-        asset_description:   row.asset_description || null,
-        asset_warranty:      row.asset_warranty || null,
-        asset_stock_status:  row.asset_stock_status || null,
-        remarks:             row.remarks || null,
+        due_amount: parseFloat(row.due_amount) || 0,
+        tds_amount: parseFloat(row.tds_amount) || 0,
+        payment_date: row.payment_date,
+        payment_mode: row.payment_mode || "bank",
+        bank_name: row.payment_mode?.toLowerCase() === "cash" ? null : (row.bank_name || null),
+        cost_ops: parseFloat(row.cost_ops) || 0,
+        cost_temp: parseFloat(row.cost_temp) || 0,
+        cost_recruitment: parseFloat(row.cost_recruitment) || 0,
+        cost_projects: parseFloat(row.cost_projects) || 0,
+        cost_others: parseFloat(row.cost_others) || 0,
+        is_billable: String(row.is_billable).toLowerCase() === "true" || row.is_billable === true,
+        invoice_number: row.invoice_number || null,
+        asset_description: row.asset_description || null,
+        asset_warranty: row.asset_warranty || null,
+        asset_stock_status: row.asset_stock_status || null,
+        remarks: row.remarks || null,
       }));
 
       const { data, error } = await supabase.rpc("bulk_insert_payments_made", {
-        rows:         rows,
-        p_file_name:  file.name,
-        p_uploaded_by: user?.email || null,
+        rows, p_file_name: file.name, p_uploaded_by: user?.email || null,
       });
-
       if (error) throw error;
 
       const result = data || {};
       const inserted = result.inserted || 0;
-      const skipped  = result.skipped  || 0;
-      const rowErrors = result.errors  || [];
+      const skipped = result.skipped || 0;
+      const rowErrors = result.errors || [];
 
       if (rowErrors.length > 0) {
-        setErrors(rowErrors.map((e) => ({
-          row: e.row_index,
-          errors: [e.reason],
-        })));
+        setErrors(rowErrors.map((e) => ({ row: e.row_index, errors: [e.reason] })));
       }
 
       if (inserted > 0) {
@@ -464,7 +522,6 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
           onClick={(e) => e.stopPropagation()}
           className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col"
         >
-          {/* Header */}
           <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between flex-shrink-0">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-orange-100 flex items-center justify-center">
@@ -480,7 +537,6 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
             </button>
           </div>
 
-          {/* Body */}
           <div className="flex-1 overflow-auto p-6 space-y-4">
             {!file && (
               <div className="border-2 border-dashed border-orange-200 rounded-xl p-8 text-center bg-orange-50/50 hover:bg-orange-50 transition cursor-pointer"
@@ -553,7 +609,6 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
             )}
           </div>
 
-          {/* Footer */}
           <div className="px-6 py-4 border-t border-gray-100 flex items-center justify-between flex-shrink-0">
             <button onClick={downloadTemplate}
               className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-orange-600 hover:bg-orange-50 rounded-lg transition">
@@ -575,21 +630,12 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
       {/* Employee Code Error Popup */}
       <AnimatePresence>
         {showEmpErrorModal && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
+          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
             className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[9999999] flex items-center justify-center p-4"
-            onClick={() => setShowEmpErrorModal(false)}
-          >
-            <motion.div
-              initial={{ scale: 0.9, y: 20 }}
-              animate={{ scale: 1, y: 0 }}
-              exit={{ scale: 0.9 }}
+            onClick={() => setShowEmpErrorModal(false)}>
+            <motion.div initial={{ scale: 0.9, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.9 }}
               onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col"
-            >
-              {/* Header */}
+              className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col">
               <div className="px-6 py-4 border-b border-rose-100 bg-rose-50 rounded-t-2xl flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-rose-100 flex items-center justify-center">
                   <AlertCircle className="w-5 h-5 text-rose-600" />
@@ -598,15 +644,11 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
                   <h3 className="font-bold text-gray-900">Invalid Employee Codes</h3>
                   <p className="text-xs text-rose-600">{empCodeErrors.length} row(s) have emp codes not found in the system</p>
                 </div>
-                <button
-                  onClick={() => setShowEmpErrorModal(false)}
-                  className="ml-auto p-2 hover:bg-rose-100 rounded-lg transition"
-                >
+                <button onClick={() => setShowEmpErrorModal(false)}
+                  className="ml-auto p-2 hover:bg-rose-100 rounded-lg transition">
                   <X className="w-4 h-4 text-rose-500" />
                 </button>
               </div>
-
-              {/* Body */}
               <div className="flex-1 overflow-auto p-4">
                 <p className="text-xs text-gray-500 mb-3">
                   These rows will be skipped. Please fix the emp codes in your Excel and re-upload.
@@ -614,12 +656,9 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
                 <table className="min-w-full text-xs border border-gray-200 rounded-lg overflow-hidden">
                   <thead className="bg-gray-50">
                     <tr>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Excel Row</th>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Emp Code</th>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Entity</th>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Dept</th>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Pay Head</th>
-                      <th className="px-3 py-2 text-right font-bold text-gray-600 border-b">Due Amt</th>
+                      {["Excel Row", "Emp Code", "Entity", "Dept", "Pay Head", "Due Amt"].map((h) => (
+                        <th key={h} className={`px-3 py-2 font-bold text-gray-600 border-b ${h === "Due Amt" ? "text-right" : "text-left"}`}>{h}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
@@ -636,13 +675,9 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
                   </tbody>
                 </table>
               </div>
-
-              {/* Footer */}
               <div className="px-6 py-4 border-t border-gray-100 bg-gray-50 rounded-b-2xl flex justify-end gap-3">
-                <button
-                  onClick={() => setShowEmpErrorModal(false)}
-                  className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-sm font-semibold transition"
-                >
+                <button onClick={() => setShowEmpErrorModal(false)}
+                  className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-sm font-semibold transition">
                   Close & Fix
                 </button>
               </div>
@@ -654,21 +689,12 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
       {/* Client Name Error Popup */}
       <AnimatePresence>
         {showClientErrorModal && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
+          <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
             className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[9999999] flex items-center justify-center p-4"
-            onClick={() => setShowClientErrorModal(false)}
-          >
-            <motion.div
-              initial={{ scale: 0.9, y: 20 }}
-              animate={{ scale: 1, y: 0 }}
-              exit={{ scale: 0.9 }}
+            onClick={() => setShowClientErrorModal(false)}>
+            <motion.div initial={{ scale: 0.9, y: 20 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.9 }}
               onClick={(e) => e.stopPropagation()}
-              className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col"
-            >
-              {/* Header */}
+              className="bg-white rounded-2xl shadow-2xl w-full max-w-lg max-h-[80vh] flex flex-col">
               <div className="px-6 py-4 border-b border-amber-100 bg-amber-50 rounded-t-2xl flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-amber-100 flex items-center justify-center">
                   <AlertCircle className="w-5 h-5 text-amber-600" />
@@ -677,15 +703,11 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
                   <h3 className="font-bold text-gray-900">Invalid Client Names</h3>
                   <p className="text-xs text-amber-700">{clientNameErrors.length} row(s) have client names not found in the system</p>
                 </div>
-                <button
-                  onClick={() => setShowClientErrorModal(false)}
-                  className="ml-auto p-2 hover:bg-amber-100 rounded-lg transition"
-                >
+                <button onClick={() => setShowClientErrorModal(false)}
+                  className="ml-auto p-2 hover:bg-amber-100 rounded-lg transition">
                   <X className="w-4 h-4 text-amber-500" />
                 </button>
               </div>
-
-              {/* Body */}
               <div className="flex-1 overflow-auto p-4">
                 <p className="text-xs text-gray-500 mb-3">
                   These rows have <strong>expense_nature = "Client"</strong> but the client name doesn't exist in <code>clients_master</code>. Please fix and re-upload.
@@ -693,12 +715,9 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
                 <table className="min-w-full text-xs border border-gray-200 rounded-lg overflow-hidden">
                   <thead className="bg-gray-50">
                     <tr>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Excel Row</th>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Client Name</th>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Entity</th>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Dept</th>
-                      <th className="px-3 py-2 text-left font-bold text-gray-600 border-b">Pay Head</th>
-                      <th className="px-3 py-2 text-right font-bold text-gray-600 border-b">Due Amt</th>
+                      {["Excel Row", "Client Name", "Entity", "Dept", "Pay Head", "Due Amt"].map((h) => (
+                        <th key={h} className={`px-3 py-2 font-bold text-gray-600 border-b ${h === "Due Amt" ? "text-right" : "text-left"}`}>{h}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
@@ -715,13 +734,9 @@ const BulkUploadModal = ({ open, onClose, onUploaded }) => {
                   </tbody>
                 </table>
               </div>
-
-              {/* Footer */}
               <div className="px-6 py-4 border-t border-gray-100 bg-gray-50 rounded-b-2xl flex justify-end gap-3">
-                <button
-                  onClick={() => setShowClientErrorModal(false)}
-                  className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-semibold transition"
-                >
+                <button onClick={() => setShowClientErrorModal(false)}
+                  className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-semibold transition">
                   Close & Fix
                 </button>
               </div>
@@ -757,6 +772,8 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
   const [deletingId, setDeletingId] = useState(null);
   const [banks, setBanks] = useState([]);
   const [toast, setToast] = useState(null);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
 
   const showToast = (msg, type = "success") => {
     setToast({ msg, type });
@@ -766,6 +783,8 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
   useEffect(() => {
     if (!open || !bulkGroup) return;
     fetchEntries();
+    setFromDate("");
+    setToDate("");
     supabase.from("bank_master").select("id, bank_name").then(({ data }) => setBanks(data || []));
   }, [open, bulkGroup]);
 
@@ -793,7 +812,6 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
       const dueAmt = parseFloat(editForm.due_amount) || 0;
       const tdsAmt = parseFloat(editForm.tds_amount) || 0;
       const transAmt = Math.max(dueAmt - tdsAmt, 0);
-
       const { error } = await supabase
         .from("payments_made")
         .update({
@@ -806,7 +824,6 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
         })
         .eq("id", editRow.id);
       if (error) throw error;
-
       await fetchEntries();
       onRefresh?.();
       showToast("Entry updated ✅");
@@ -843,9 +860,10 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
 
   if (!open || !bulkGroup) return null;
 
-  const totalDue = entries.reduce((s, r) => s + Number(r.due_amount || 0), 0);
-  const totalTds = entries.reduce((s, r) => s + Number(r.tds_amount || 0), 0);
-  const totalTransfer = entries.reduce((s, r) => s + Number(r.transfer_amount || 0), 0);
+  const filteredEntries = entries.filter((r) => inDateRange(r.payment_date, fromDate, toDate));
+  const totalDue = filteredEntries.reduce((s, r) => s + Number(r.due_amount || 0), 0);
+  const totalTds = filteredEntries.reduce((s, r) => s + Number(r.tds_amount || 0), 0);
+  const totalTransfer = filteredEntries.reduce((s, r) => s + Number(r.transfer_amount || 0), 0);
 
   return ReactDOM.createPortal(
     <AnimatePresence>
@@ -869,7 +887,7 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
           onClick={(e) => e.stopPropagation()}
           className="bg-white rounded-3xl shadow-2xl w-full max-w-[98vw] h-[95vh] overflow-hidden flex flex-col">
           
-          {/* Header - Indigo theme for bulk detail */}
+          {/* Header */}
           <div className="relative px-6 py-5 flex-shrink-0" style={{ background: "linear-gradient(135deg, #1e3a5f 0%, #3b5998 50%, #6366f1 100%)" }}>
             <div className="absolute top-0 right-0 w-48 h-48 bg-white/5 rounded-full -translate-y-16 translate-x-16" />
             <div className="relative flex items-start justify-between">
@@ -880,16 +898,17 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
                   </div>
                   <h2 className="text-xl font-bold text-white tracking-tight">Bulk Upload: {bulkGroup.bulk_upload_file_name}</h2>
                 </div>
-                <p className="text-indigo-200 text-xs ml-11">{entries.length} records · uploaded {fmtDate(bulkGroup.bulk_upload_date)}</p>
+                <p className="text-indigo-200 text-xs ml-11">
+                  {filteredEntries.length}{entries.length !== filteredEntries.length ? ` of ${entries.length}` : ""} records · uploaded {fmtDate(bulkGroup.bulk_upload_date)}
+                </p>
               </div>
               <button onClick={onClose} className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors">
                 <X size={16} className="text-white/80" />
               </button>
             </div>
-            {/* Stats */}
             <div className="relative mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2">
               {[
-                { label: "Records", value: entries.length, icon: Layers },
+                { label: "Records", value: filteredEntries.length, icon: Layers },
                 { label: "Due", value: fmt(totalDue), icon: TrendingDown },
                 { label: "TDS", value: fmt(totalTds), icon: Users },
                 { label: "Transfer", value: fmt(totalTransfer), icon: Building2 },
@@ -907,17 +926,37 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
             </div>
           </div>
 
-          {/* Table - Same structure as main but with indigo accents */}
+          {/* Single filter line: date range only */}
+          <div className="flex-shrink-0 px-5 py-2.5 border-b border-indigo-100 bg-indigo-50/60 flex items-center gap-2 flex-wrap">
+            <CalendarRange size={12} className="text-indigo-500" />
+            <span className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Date</span>
+            <input type="date" value={fromDate}
+              onChange={(e) => setFromDate(e.target.value)}
+              className="bg-white border border-indigo-200 rounded-lg px-2 py-1 text-[11px] text-slate-700 focus:outline-none focus:border-indigo-400" />
+            <span className="text-[10px] text-slate-400 font-bold">→</span>
+            <input type="date" value={toDate}
+              onChange={(e) => setToDate(e.target.value)}
+              className="bg-white border border-indigo-200 rounded-lg px-2 py-1 text-[11px] text-slate-700 focus:outline-none focus:border-indigo-400" />
+            {(fromDate || toDate) && (
+              <button onClick={() => { setFromDate(""); setToDate(""); }}
+                className="px-2.5 py-1 rounded-full text-[10px] font-bold bg-rose-50 text-rose-600 border border-rose-200 hover:bg-rose-100 transition">
+                ✕ Clear
+              </button>
+            )}
+          </div>
+
           <div className="flex-1 overflow-auto bg-slate-50">
             {loading ? (
               <div className="flex flex-col items-center justify-center h-full gap-3">
                 <div className="w-10 h-10 rounded-full border-2 border-indigo-200 border-t-indigo-600 animate-spin" />
                 <p className="text-sm text-slate-400">Fetching entries…</p>
               </div>
-            ) : entries.length === 0 ? (
+            ) : filteredEntries.length === 0 ? (
               <div className="flex flex-col items-center justify-center h-full gap-3">
                 <AlertCircle size={24} className="text-indigo-300" />
-                <p className="text-sm text-slate-500 font-medium">No entries found</p>
+                <p className="text-sm text-slate-500 font-medium">
+                  {entries.length === 0 ? "No entries found" : "No entries in this date range"}
+                </p>
               </div>
             ) : (
               <table className="min-w-full text-sm border-collapse">
@@ -930,14 +969,13 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
                   </tr>
                 </thead>
                 <tbody>
-                  {entries.map((row, index) => {
+                  {filteredEntries.map((row, index) => {
                     const locked = isRowLocked(row.payment_date, isAdmin);
                     return (
                       <React.Fragment key={row.id || index}>
                         <tr className={`border-b border-indigo-100 transition-colors ${
                           deletingId === row.id ? "opacity-30 pointer-events-none" : ""
                         } ${editRow?.id === row.id ? "bg-indigo-50/80" : index % 2 === 0 ? "bg-white hover:bg-indigo-50" : "bg-indigo-50/40 hover:bg-indigo-50"}`}>
-                          
                           <td className="px-4 py-3 text-center text-xs text-slate-400 font-medium">{index + 1}</td>
                           <td className="px-4 py-3 whitespace-nowrap"><span className="font-semibold text-slate-800 text-xs">{row.client_name || "—"}</span></td>
                           <td className="px-4 py-3 whitespace-nowrap"><span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-indigo-100 text-indigo-800 text-[10px] font-bold">{row.entity || "—"}</span></td>
@@ -950,8 +988,6 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
                           <td className="px-4 py-3 whitespace-nowrap"><div className="flex items-center gap-1.5"><Building2 size={11} className="text-slate-300" /><span className="text-xs text-slate-600">{row.bank_name || "—"}</span></div></td>
                           <td className="px-4 py-3 whitespace-nowrap"><BoolPill value={row.is_billable} /></td>
                           <td className="px-4 py-3 whitespace-nowrap"><BoolPill value={row.petty_cash} yesLabel="CASH" noLabel="NO" /></td>
-                          
-                          {/* Edit */}
                           <td className="px-4 py-3 whitespace-nowrap">
                             {editRow?.id === row.id ? (
                               <div className="flex items-center gap-1">
@@ -963,10 +999,8 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
                                   className="px-2 py-1.5 border border-gray-200 text-gray-500 rounded-lg text-[11px] hover:bg-gray-50 transition-colors">✕</button>
                               </div>
                             ) : locked ? (
-                              <span
-                                title={LOCK_TOOLTIP}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed select-none"
-                              >
+                              <span title={LOCK_TOOLTIP}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed select-none">
                                 <Lock size={10} /> Edit
                               </span>
                             ) : canEdit ? (
@@ -984,16 +1018,12 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
                               </button>
                             ) : null}
                           </td>
-                          
-                          {/* Delete */}
                           <td className="px-4 py-3 whitespace-nowrap">
                             {deletingId === row.id ? (
                               <Loader2 size={14} className="animate-spin text-rose-400" />
                             ) : locked ? (
-                              <span
-                                title={LOCK_TOOLTIP}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed select-none"
-                              >
+                              <span title={LOCK_TOOLTIP}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed select-none">
                                 <Lock size={10} /> Delete
                               </span>
                             ) : canDelete ? (
@@ -1005,7 +1035,6 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
                           </td>
                         </tr>
 
-                        {/* Inline Edit Form */}
                         {editRow?.id === row.id && (
                           <tr className="bg-indigo-50/90 border-b-2 border-indigo-300">
                             <td colSpan={2} />
@@ -1082,7 +1111,7 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
                 <tfoot className="sticky bottom-0">
                   <tr style={{ background: "#1e3a5f" }}>
                     <td colSpan={5} className="px-4 py-3">
-                      <span className="text-[11px] font-bold text-indigo-300 uppercase tracking-widest">Total ({entries.length})</span>
+                      <span className="text-[11px] font-bold text-indigo-300 uppercase tracking-widest">Total ({filteredEntries.length})</span>
                     </td>
                     <td className="px-4 py-3 text-right"><span className="font-bold text-white text-base">{fmt(totalDue)}</span></td>
                     <td className="px-4 py-3 text-right"><span className="font-bold text-indigo-300 text-sm">{fmt(totalTds)}</span></td>
@@ -1094,7 +1123,6 @@ const BulkGroupDetailModal = ({ open, onClose, bulkGroup, onRefresh }) => {
             )}
           </div>
 
-          {/* Footer */}
           <div className="flex-shrink-0 px-5 pb-5 pt-3 border-t border-slate-100 bg-white flex items-center gap-3">
             <button onClick={fetchEntries}
               className="flex items-center gap-2 px-4 py-2.5 rounded-2xl border border-slate-200 text-slate-600 text-sm font-semibold hover:bg-slate-50 transition-colors">
@@ -1121,26 +1149,21 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
   const [filterCash, setFilterCash] = useState("All");
   const [exporting, setExporting] = useState(false);
 
-  // Bulk upload state
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+
   const [bulkUploadOpen, setBulkUploadOpen] = useState(false);
   const [bulkGroups, setBulkGroups] = useState([]);
   const [bulkDetailOpen, setBulkDetailOpen] = useState(false);
   const [selectedBulkGroup, setSelectedBulkGroup] = useState(null);
-  const [viewMode, setViewMode] = useState("all"); // "all" | "bulk"
+  const [viewMode, setViewMode] = useState("all");
 
-  // ── Edit state ──────────────────────────────────────────────────────────────
   const [editRow, setEditRow] = useState(null);
   const [editForm, setEditForm] = useState({});
   const [savingEdit, setSavingEdit] = useState(false);
-
-  // ── Delete state ────────────────────────────────────────────────────────────
   const [confirmRow, setConfirmRow] = useState(null);
   const [deletingId, setDeletingId] = useState(null);
-
-  // ── Toast state ─────────────────────────────────────────────────────────────
   const [toast, setToast] = useState(null);
-
-  // ── Banks for edit dropdown ─────────────────────────────────────────────────
   const [banks, setBanks] = useState([]);
 
   const showToast = (msg, type = "success") => {
@@ -1153,22 +1176,20 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
     setSearch("");
     setFilterBill("All");
     setFilterCash("All");
+    setFromDate("");
+    setToDate("");
     setEditRow(null);
     setEditForm({});
     setConfirmRow(null);
     setViewMode("all");
     fetchExpenses();
     fetchBulkGroups();
-    supabase
-      .from("bank_master")
-      .select("id, bank_name")
-      .then(({ data }) => setBanks(data || []));
+    supabase.from("bank_master").select("id, bank_name").then(({ data }) => setBanks(data || []));
   }, [open]);
 
   const fetchExpenses = async () => {
     setLoading(true);
     try {
-      // Only non-bulk records in "All" view — new column is bulk_batch_id
       const { data, error } = await supabase
         .from("payment_made_view")
         .select("*")
@@ -1187,7 +1208,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
     try {
       const { data, error } = await supabase.rpc("get_expense_bulk_batches");
       if (error) throw error;
-      // Map RPC columns to the shape the UI expects
       setBulkGroups(
         (data || []).map((b) => ({
           bulk_upload_id: b.batch_id,
@@ -1233,7 +1253,7 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
 
   if (!open) return null;
 
-  /* ── Filtered rows ── */
+  /* Filtered rows: search + billable + cash + date range */
   const filtered = rows.filter((r) => {
     const q = search.toLowerCase();
     const matchSearch =
@@ -1249,26 +1269,39 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
       filterCash === "All" ||
       (filterCash === "Cash" && r.petty_cash) ||
       (filterCash === "Non-Cash" && !r.petty_cash);
-    return matchSearch && matchBill && matchCash;
+    const matchDate = inDateRange(r.payment_date, fromDate, toDate);
+    return matchSearch && matchBill && matchCash && matchDate;
+  });
+
+  /* Filtered bulk groups by upload date */
+  const filteredBulkGroups = bulkGroups.filter((g) => {
+    const matchSearch =
+      !search || g.bulk_upload_file_name?.toLowerCase().includes(search.toLowerCase());
+    const matchDate = inDateRange(g.bulk_upload_date, fromDate, toDate);
+    return matchSearch && matchDate;
   });
 
   const totalDue = filtered.reduce((s, r) => s + Number(r.due_amount || 0), 0);
-  const totalTransfer = filtered.reduce(
-    (s, r) => s + Number(r.transfer_amount || 0),
-    0
-  );
+  const totalTransfer = filtered.reduce((s, r) => s + Number(r.transfer_amount || 0), 0);
   const totalTds = filtered.reduce((s, r) => s + Number(r.tds_amount || 0), 0);
 
-  /* ── Delete handler ── */
+  const hasActiveFilters =
+    search || filterBill !== "All" || filterCash !== "All" || fromDate || toDate;
+
+  const clearAllFilters = () => {
+    setSearch("");
+    setFilterBill("All");
+    setFilterCash("All");
+    setFromDate("");
+    setToDate("");
+  };
+
   const handleDelete = async () => {
     if (!confirmRow) return;
-    
-    // Handle bulk group deletion
     if (confirmRow.bulk_upload_id && !confirmRow.id) {
       await handleDeleteBulk(confirmRow);
       return;
     }
-    
     const id = confirmRow.id;
     setConfirmRow(null);
     setDeletingId(id);
@@ -1288,7 +1321,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
     }
   };
 
-  /* ── Edit save handler ── */
   const handleSaveEdit = async () => {
     if (!editRow) return;
     setSavingEdit(true);
@@ -1296,7 +1328,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
       const dueAmt = parseFloat(editForm.due_amount) || 0;
       const tdsAmt = parseFloat(editForm.tds_amount) || 0;
       const transAmt = Math.max(dueAmt - tdsAmt, 0);
-
       const { error } = await supabase
         .from("payments_made")
         .update({
@@ -1312,7 +1343,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
         })
         .eq("id", editRow.id);
       if (error) throw error;
-
       window.refreshDashboard?.();
       onSaved?.();
       await fetchExpenses();
@@ -1327,23 +1357,11 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
   };
 
   const DEPT_OPTIONS = [
-    "Common",
-    "OS",
-    "Temp",
-    "Rec",
-    "BD",
-    "Accts",
-    "HR",
-    "Admin",
-    "IT",
-    "Legal",
-    "Projects",
-    "Others",
+    "Common", "OS", "Temp", "Rec", "BD", "Accts", "HR", "Admin", "IT", "Legal", "Projects", "Others",
   ];
 
   return ReactDOM.createPortal(
     <AnimatePresence>
-      {/* Confirm delete dialog — renders above modal */}
       {confirmRow && (
         <ConfirmDeleteDialog
           row={confirmRow}
@@ -1353,7 +1371,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
         />
       )}
 
-      {/* Toast */}
       {toast && (
         <motion.div
           initial={{ opacity: 0, y: 30 }}
@@ -1363,11 +1380,7 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
             toast.type === "error" ? "bg-rose-600" : "bg-emerald-600"
           }`}
         >
-          {toast.type === "error" ? (
-            <AlertCircle size={14} />
-          ) : (
-            <CheckCircle size={14} />
-          )}
+          {toast.type === "error" ? <AlertCircle size={14} /> : <CheckCircle size={14} />}
           {toast.msg}
         </motion.div>
       )}
@@ -1388,8 +1401,7 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
           <div
             className="relative px-6 py-5 flex-shrink-0"
             style={{
-              background:
-                "linear-gradient(135deg, #431407 0%, #9a3412 50%, #ea580c 100%)",
+              background: "linear-gradient(135deg, #431407 0%, #9a3412 50%, #ea580c 100%)",
             }}
           >
             <div className="absolute top-0 right-0 w-48 h-48 bg-white/5 rounded-full -translate-y-16 translate-x-16" />
@@ -1404,12 +1416,19 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                   </h2>
                 </div>
                 <p className="text-orange-300 text-xs ml-11">
-                  {viewMode === "all" ? filtered.length : bulkGroups.length} records · edit & delete inline
+                  {viewMode === "all"
+                    ? filtered.length !== rows.length
+                      ? `${filtered.length} of ${rows.length} records`
+                      : `${filtered.length} records`
+                    : filteredBulkGroups.length !== bulkGroups.length
+                    ? `${filteredBulkGroups.length} of ${bulkGroups.length} bulk uploads`
+                    : `${bulkGroups.length} bulk uploads`}{" "}
+                  · edit & delete inline
                 </p>
               </div>
               <div className="flex items-center gap-2">
                 {/* View Mode Toggle */}
-                <div className="flex items-center bg-white/10 rounded-xl p-0.5 mr-2">
+                <div className="flex items-center bg-white/10 rounded-xl p-0.5">
                   <button
                     onClick={() => setViewMode("all")}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
@@ -1432,26 +1451,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                     Bulk Uploads ({bulkGroups.length})
                   </button>
                 </div>
-
-                <button
-                  onClick={() => {
-                    setExporting(true);
-                    try {
-                      exportToExcel(viewMode === "all" ? filtered : []);
-                    } finally {
-                      setExporting(false);
-                    }
-                  }}
-                  disabled={exporting || (viewMode === "all" && filtered.length === 0)}
-                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-all disabled:opacity-40"
-                >
-                  {exporting ? (
-                    <RefreshCw size={13} className="animate-spin" />
-                  ) : (
-                    <Download size={13} />
-                  )}{" "}
-                  Export
-                </button>
                 <button
                   onClick={onClose}
                   className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center transition-colors"
@@ -1460,18 +1459,15 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                 </button>
               </div>
             </div>
-            {/* Stats - only show for "all" mode */}
+
+            {/* Stats - only "all" mode */}
             {viewMode === "all" && (
               <div className="relative mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2">
                 {[
                   { label: "Records", value: filtered.length, icon: Layers },
                   { label: "Due", value: fmt(totalDue), icon: TrendingDown },
                   { label: "TDS", value: fmt(totalTds), icon: Users },
-                  {
-                    label: "Transfer",
-                    value: fmt(totalTransfer),
-                    icon: Building2,
-                  },
+                  { label: "Transfer", value: fmt(totalTransfer), icon: Building2 },
                 ].map(({ label, value, icon: Icon }) => (
                   <div
                     key={label}
@@ -1494,71 +1490,154 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
             )}
           </div>
 
-          {/* ── FILTERS ── */}
-          <div className="flex-shrink-0 px-5 pt-4 pb-3 border-b border-slate-100 space-y-3 bg-white">
-            <div className="flex items-center gap-3">
-              <div className="relative flex-1">
+          {/* ── SINGLE UNIFIED FILTER HEADER LINE ── */}
+          <div className="flex-shrink-0 px-5 py-2.5 border-b border-slate-100 bg-white">
+            <div className="flex items-center gap-2 flex-wrap">
+              {/* Search */}
+              <div className="relative flex-1 min-w-[220px]">
                 <Search
                   size={14}
                   className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
                 />
                 <input
                   type="text"
-                  placeholder={viewMode === "all" ? "Search client, entity, department, pay head, bank…" : "Search bulk upload file name…"}
+                  placeholder={
+                    viewMode === "all"
+                      ? "Search client, entity, department, pay head, bank…"
+                      : "Search bulk upload file name…"
+                  }
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-4 py-2.5 text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:border-orange-400 focus:ring-2 focus:ring-orange-400/20 transition-all"
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl pl-9 pr-3 py-2 text-sm text-slate-800 placeholder-slate-400 focus:outline-none focus:border-orange-400 focus:ring-2 focus:ring-orange-400/20 transition-all"
                 />
               </div>
-              {/* Bulk Upload Button */}
-              <button
-                onClick={() => setBulkUploadOpen(true)}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold transition shadow-lg whitespace-nowrap"
-              >
-                <Upload size={14} /> Bulk Upload
-              </button>
-              {/* Template Button */}
-              <button
-                onClick={downloadTemplate}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-xl border-2 border-orange-200 text-orange-700 text-sm font-semibold hover:bg-orange-50 transition whitespace-nowrap"
-              >
-                <FileSpreadsheet size={14} /> Template
-              </button>
-            </div>
-            
-            {/* Only show filters in "All" mode */}
-            {viewMode === "all" && (
-              <div className="flex items-center gap-2 flex-wrap">
-                <Filter size={12} className="text-slate-400" />
-                {["All", "Billable", "Non-Billable"].map((t) => (
+
+              {/* Date range */}
+              <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5">
+                <CalendarRange size={13} className="text-orange-500" />
+                <input
+                  type="date"
+                  value={fromDate}
+                  onChange={(e) => setFromDate(e.target.value)}
+                  className="bg-transparent text-[11px] text-slate-700 focus:outline-none"
+                  title="From date"
+                />
+                <span className="text-[10px] text-slate-400 font-bold">→</span>
+                <input
+                  type="date"
+                  value={toDate}
+                  onChange={(e) => setToDate(e.target.value)}
+                  className="bg-transparent text-[11px] text-slate-700 focus:outline-none"
+                  title="To date"
+                />
+                {(fromDate || toDate) && (
                   <button
-                    key={t}
-                    onClick={() => setFilterBill(t)}
-                    className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all ${
-                      filterBill === t
-                        ? "bg-orange-600 text-white shadow-sm"
-                        : "bg-slate-100 text-slate-500 hover:bg-slate-200"
-                    }`}
+                    onClick={() => { setFromDate(""); setToDate(""); }}
+                    className="ml-1 text-[10px] font-bold text-rose-500 hover:text-rose-700"
+                    title="Clear dates"
                   >
-                    {t}
+                    ✕
                   </button>
-                ))}
-                <div className="w-px h-4 bg-slate-200 mx-1" />
-                {["All", "Cash", "Non-Cash"].map((t) => (
-                  <button
-                    key={t}
-                    onClick={() => setFilterCash(t)}
-                    className={`px-3 py-1 rounded-full text-[11px] font-bold transition-all ${
-                      filterCash === t
-                        ? "bg-red-600 text-white shadow-sm"
-                        : "bg-slate-100 text-slate-500 hover:bg-slate-200"
-                    }`}
-                  >
-                    {t}
-                  </button>
-                ))}
+                )}
               </div>
-            )}
+
+              {/* Billable + Cash filters — only All mode */}
+              {viewMode === "all" && (
+                <>
+                  <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-xl px-2 py-1.5">
+                    <Filter size={11} className="text-slate-400" />
+                    {["All", "Billable", "Non-Billable"].map((t) => (
+                      <button
+                        key={t}
+                        onClick={() => setFilterBill(t)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-all ${
+                          filterBill === t
+                            ? "bg-orange-600 text-white shadow-sm"
+                            : "text-slate-500 hover:bg-slate-200"
+                        }`}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-xl px-2 py-1.5">
+                    {["All", "Cash", "Non-Cash"].map((t) => (
+                      <button
+                        key={t}
+                        onClick={() => setFilterCash(t)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold transition-all ${
+                          filterCash === t
+                            ? "bg-red-600 text-white shadow-sm"
+                            : "text-slate-500 hover:bg-slate-200"
+                        }`}
+                      >
+                        {t}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {/* Clear all */}
+              {hasActiveFilters && (
+                <button
+                  onClick={clearAllFilters}
+                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold bg-rose-50 text-rose-600 border border-rose-200 hover:bg-rose-100 transition"
+                >
+                  Clear All
+                </button>
+              )}
+
+              {/* Actions */}
+              <div className="ml-auto flex items-center gap-2">
+                <button
+                  onClick={() => setBulkUploadOpen(true)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition shadow-sm whitespace-nowrap"
+                >
+                  <Upload size={13} /> Bulk Upload
+                </button>
+                <button
+                  onClick={downloadTemplate}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-orange-200 text-orange-700 text-xs font-semibold hover:bg-orange-50 transition whitespace-nowrap"
+                >
+                  <FileSpreadsheet size={13} /> Template
+                </button>
+                <button
+                  onClick={() => {
+                    const meta = { search, fromDate, toDate, filterBill, filterCash, viewMode };
+                    if (viewMode === "bulk") {
+                      if (filteredBulkGroups.length === 0) {
+                        showToast("No bulk uploads to export with current filters", "error");
+                        return;
+                      }
+                      exportBulkGroupsToExcel(filteredBulkGroups, meta);
+                      return;
+                    }
+                    if (filtered.length === 0) {
+                      showToast("No records to export with current filters", "error");
+                      return;
+                    }
+                    setExporting(true);
+                    try {
+                      exportToExcel(filtered, meta); // always uses the filtered array
+                    } finally {
+                      setExporting(false);
+                    }
+                  }}
+                  disabled={
+                    viewMode === "all" ? filtered.length === 0 : filteredBulkGroups.length === 0
+                  }
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold transition shadow-sm disabled:opacity-40 whitespace-nowrap"
+                >
+                  {exporting ? (
+                    <RefreshCw size={13} className="animate-spin" />
+                  ) : (
+                    <Download size={13} />
+                  )}
+                  Export
+                </button>
+              </div>
+            </div>
           </div>
 
           {/* ── TABLE / CONTENT ── */}
@@ -1569,93 +1648,90 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                 <p className="text-sm text-slate-400">Fetching expenses…</p>
               </div>
             ) : viewMode === "bulk" ? (
-              /* ─── BULK GROUPS VIEW ─── */
               <div className="p-4 space-y-3">
-                {bulkGroups.length === 0 ? (
+                {filteredBulkGroups.length === 0 ? (
                   <div className="flex flex-col items-center justify-center h-full gap-3 py-20">
                     <Package size={32} className="text-slate-300" />
-                    <p className="text-sm text-slate-500 font-medium">No bulk uploads found</p>
+                    <p className="text-sm text-slate-500 font-medium">
+                      {bulkGroups.length === 0
+                        ? "No bulk uploads found"
+                        : "No bulk uploads in this date range"}
+                    </p>
                   </div>
                 ) : (
-                  bulkGroups
-                    .filter((g) => !search || g.bulk_upload_file_name?.toLowerCase().includes(search.toLowerCase()))
-                    .map((group, index) => (
-                      <div key={group.bulk_upload_id} className="bg-white rounded-xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow overflow-hidden">
-                        <div className="flex items-center gap-3 px-4 py-3 cursor-pointer hover:bg-slate-50"
-                          onClick={() => openBulkDetail(group)}>
-                          <div className="w-10 h-10 rounded-lg bg-indigo-100 flex items-center justify-center flex-shrink-0">
-                            <FolderOpen size={18} className="text-indigo-600" />
-                          </div>
-                          <div className="flex-1 min-w-0">
-                            <p className="text-sm font-bold text-gray-900 truncate">
-                              {group.bulk_upload_file_name || "Untitled Upload"}
-                            </p>
-                            <p className="text-xs text-gray-500">
-                              {group.record_count} records · uploaded {fmtDate(group.bulk_upload_date)}
-                              {group.uploaded_by && ` · by ${group.uploaded_by}`}
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-3">
-                            {/* Live totals from RPC */}
-                            <div className="hidden sm:flex flex-col items-end">
-                              <span className="text-xs font-bold text-indigo-700">{fmt(group.total_due)}</span>
-                              <span className="text-[10px] text-gray-400">Due · TDS {fmt(group.total_tds)}</span>
-                            </div>
-                            <span className="px-2.5 py-1 bg-indigo-50 text-indigo-700 rounded-full text-xs font-bold">
-                              {group.record_count} entries
-                            </span>
-                            <ChevronRight size={16} className="text-gray-400" />
-                          </div>
+                  filteredBulkGroups.map((group) => (
+                    <div
+                      key={group.bulk_upload_id}
+                      className="bg-white rounded-xl border border-slate-200 shadow-sm hover:shadow-md transition-shadow overflow-hidden"
+                    >
+                      <div
+                        className="flex items-center gap-3 px-4 py-3 cursor-pointer hover:bg-slate-50"
+                        onClick={() => openBulkDetail(group)}
+                      >
+                        <div className="w-10 h-10 rounded-lg bg-indigo-100 flex items-center justify-center flex-shrink-0">
+                          <FolderOpen size={18} className="text-indigo-600" />
                         </div>
-                        {/* Inline actions */}
-                        <div className="px-4 pb-3 flex items-center gap-2 border-t border-slate-100 pt-2">
-                          <button
-                            onClick={() => openBulkDetail(group)}
-                            className="flex items-center gap-1 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-xs font-semibold transition"
-                          >
-                            <Users size={12} /> View Details
-                          </button>
-                          {canDelete && (
-                            <button
-                              onClick={() => setConfirmRow({ ...group, id: null })}
-                              className="flex items-center gap-1 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg text-xs font-semibold transition"
-                            >
-                              <Trash2 size={12} /> Delete All ({group.record_count})
-                            </button>
-                          )}
+                        <div className="flex-1 min-w-0">
+                          <p className="text-sm font-bold text-gray-900 truncate">
+                            {group.bulk_upload_file_name || "Untitled Upload"}
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            {group.record_count} records · uploaded {fmtDate(group.bulk_upload_date)}
+                            {group.uploaded_by && ` · by ${group.uploaded_by}`}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <div className="hidden sm:flex flex-col items-end">
+                            <span className="text-xs font-bold text-indigo-700">
+                              {fmt(group.total_due)}
+                            </span>
+                            <span className="text-[10px] text-gray-400">
+                              Due · TDS {fmt(group.total_tds)}
+                            </span>
+                          </div>
+                          <span className="px-2.5 py-1 bg-indigo-50 text-indigo-700 rounded-full text-xs font-bold">
+                            {group.record_count} entries
+                          </span>
+                          <ChevronRight size={16} className="text-gray-400" />
                         </div>
                       </div>
-                    ))
+                      <div className="px-4 pb-3 flex items-center gap-2 border-t border-slate-100 pt-2">
+                        <button
+                          onClick={() => openBulkDetail(group)}
+                          className="flex items-center gap-1 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-lg text-xs font-semibold transition"
+                        >
+                          <Users size={12} /> View Details
+                        </button>
+                        {canDelete && (
+                          <button
+                            onClick={() => setConfirmRow({ ...group, id: null })}
+                            className="flex items-center gap-1 px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-600 rounded-lg text-xs font-semibold transition"
+                          >
+                            <Trash2 size={12} /> Delete All ({group.record_count})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
                 )}
               </div>
             ) : filtered.length === 0 ? (
-              /* ─── ALL RECORDS VIEW - Empty ─── */
               <div className="flex flex-col items-center justify-center h-full gap-3">
                 <AlertCircle size={24} className="text-orange-300" />
                 <p className="text-sm text-slate-500 font-medium">
-                  No expense records found
+                  {rows.length === 0
+                    ? "No expense records found"
+                    : "No records match the current filters"}
                 </p>
               </div>
             ) : (
-              /* ─── ALL RECORDS VIEW - Table ─── */
               <table className="min-w-full text-sm border-collapse">
                 <thead className="sticky top-0 z-10">
                   <tr>
                     {[
-                      "#",
-                      "Client",
-                      "Entity",
-                      "Dept",
-                      "Pay Head",
-                      "Due",
-                      "TDS",
-                      "Transfer",
-                      "Date",
-                      "Bank",
-                      "Billable",
-                      "Cash",
-                      "Edit",
-                      "Delete",
+                      "#", "Client", "Entity", "Dept", "Pay Head", "Due",
+                      "TDS", "Transfer", "Date", "Bank", "Billable", "Cash",
+                      "Edit", "Delete",
                     ].map((h) => (
                       <th
                         key={h}
@@ -1672,12 +1748,9 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                     const locked = isRowLocked(row.payment_date, isAdmin);
                     return (
                       <React.Fragment key={row.id || index}>
-                        {/* ── Data row ── */}
                         <tr
                           className={`border-b border-orange-100 transition-colors ${
-                            deletingId === row.id
-                              ? "opacity-30 pointer-events-none"
-                              : ""
+                            deletingId === row.id ? "opacity-30 pointer-events-none" : ""
                           } ${
                             editRow?.id === row.id
                               ? "bg-orange-50/80"
@@ -1740,14 +1813,8 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                             <BoolPill value={row.is_billable} />
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap">
-                            <BoolPill
-                              value={row.petty_cash}
-                              yesLabel="CASH"
-                              noLabel="NO"
-                            />
+                            <BoolPill value={row.petty_cash} yesLabel="CASH" noLabel="NO" />
                           </td>
-
-                          {/* Edit button */}
                           <td className="px-4 py-3 whitespace-nowrap">
                             {editRow?.id === row.id ? (
                               <div className="flex items-center gap-1">
@@ -1764,10 +1831,7 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                                   Save
                                 </button>
                                 <button
-                                  onClick={() => {
-                                    setEditRow(null);
-                                    setEditForm({});
-                                  }}
+                                  onClick={() => { setEditRow(null); setEditForm({}); }}
                                   className="px-2 py-1.5 border border-gray-200 text-gray-500 rounded-lg text-[11px] hover:bg-gray-50 transition-colors"
                                 >
                                   ✕
@@ -1790,8 +1854,7 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                                     payment_date: row.payment_date,
                                     bank_id: row.bank_id,
                                     department: row.department,
-                                    payment_description:
-                                      row.payment_description || "",
+                                    payment_description: row.payment_description || "",
                                     remarks: row.remarks || "",
                                   });
                                 }}
@@ -1801,14 +1864,9 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                               </button>
                             ) : null}
                           </td>
-
-                          {/* Delete button */}
                           <td className="px-4 py-3 whitespace-nowrap">
                             {deletingId === row.id ? (
-                              <Loader2
-                                size={14}
-                                className="animate-spin text-rose-400"
-                              />
+                              <Loader2 size={14} className="animate-spin text-rose-400" />
                             ) : locked ? (
                               <span
                                 title={LOCK_TOOLTIP}
@@ -1827,26 +1885,21 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                           </td>
                         </tr>
 
-                        {/* ── Inline edit form row ── */}
                         {editRow?.id === row.id && (
                           <tr className="bg-orange-50/90 border-b-2 border-orange-300">
                             <td colSpan={2} />
-                            {/* Due Amount */}
                             <td className="px-3 py-3">
                               <label className="text-[9px] text-gray-500 font-bold uppercase block mb-1">
                                 Due Amount
                               </label>
                               <div className="relative">
-                                <span className="absolute left-2 top-1.5 text-gray-400 text-xs">
-                                  ₹
-                                </span>
+                                <span className="absolute left-2 top-1.5 text-gray-400 text-xs">₹</span>
                                 <input
                                   type="number"
                                   value={editForm.due_amount}
                                   onChange={(e) => {
                                     const d = parseFloat(e.target.value) || 0;
-                                    const t =
-                                      parseFloat(editForm.tds_amount) || 0;
+                                    const t = parseFloat(editForm.tds_amount) || 0;
                                     setEditForm((f) => ({
                                       ...f,
                                       due_amount: d,
@@ -1857,22 +1910,18 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                                 />
                               </div>
                             </td>
-                            {/* TDS */}
                             <td className="px-3 py-3">
                               <label className="text-[9px] text-gray-500 font-bold uppercase block mb-1">
                                 TDS
                               </label>
                               <div className="relative">
-                                <span className="absolute left-2 top-1.5 text-gray-400 text-xs">
-                                  ₹
-                                </span>
+                                <span className="absolute left-2 top-1.5 text-gray-400 text-xs">₹</span>
                                 <input
                                   type="number"
                                   value={editForm.tds_amount}
                                   onChange={(e) => {
                                     const t = parseFloat(e.target.value) || 0;
-                                    const d =
-                                      parseFloat(editForm.due_amount) || 0;
+                                    const d = parseFloat(editForm.due_amount) || 0;
                                     setEditForm((f) => ({
                                       ...f,
                                       tds_amount: t,
@@ -1883,7 +1932,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                                 />
                               </div>
                             </td>
-                            {/* Transfer (auto) */}
                             <td className="px-3 py-3">
                               <label className="text-[9px] text-gray-500 font-bold uppercase block mb-1">
                                 Transfer (auto)
@@ -1899,7 +1947,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                                 ).toLocaleString("en-IN")}
                               </div>
                             </td>
-                            {/* Date */}
                             <td className="px-3 py-3">
                               <label className="text-[9px] text-gray-500 font-bold uppercase block mb-1">
                                 Date
@@ -1916,7 +1963,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                                 className="w-full border-2 border-orange-200 bg-white rounded-lg px-2 py-1.5 text-xs text-gray-700 outline-none focus:border-orange-400"
                               />
                             </td>
-                            {/* Bank */}
                             <td className="px-3 py-3">
                               <label className="text-[9px] text-gray-500 font-bold uppercase block mb-1">
                                 Bank
@@ -1924,10 +1970,7 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                               <select
                                 value={editForm.bank_id || ""}
                                 onChange={(e) =>
-                                  setEditForm((f) => ({
-                                    ...f,
-                                    bank_id: e.target.value,
-                                  }))
+                                  setEditForm((f) => ({ ...f, bank_id: e.target.value }))
                                 }
                                 className="w-full border-2 border-orange-200 bg-white rounded-lg px-2 py-1.5 text-xs text-gray-700 outline-none focus:border-orange-400"
                               >
@@ -1939,7 +1982,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                                 ))}
                               </select>
                             </td>
-                            {/* Department */}
                             <td className="px-3 py-3">
                               <label className="text-[9px] text-gray-500 font-bold uppercase block mb-1">
                                 Department
@@ -1947,10 +1989,7 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                               <select
                                 value={editForm.department || ""}
                                 onChange={(e) =>
-                                  setEditForm((f) => ({
-                                    ...f,
-                                    department: e.target.value,
-                                  }))
+                                  setEditForm((f) => ({ ...f, department: e.target.value }))
                                 }
                                 className="w-full border-2 border-orange-200 bg-white rounded-lg px-2 py-1.5 text-xs text-gray-700 outline-none focus:border-orange-400"
                               >
@@ -1962,18 +2001,13 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                                 ))}
                               </select>
                             </td>
-                            {/* Description */}
                             <td colSpan={2} className="px-3 py-3">
                               <label className="text-[9px] text-gray-500 font-bold uppercase block mb-1">
                                 Description / Remarks
                               </label>
                               <input
                                 type="text"
-                                value={
-                                  editForm.payment_description ||
-                                  editForm.remarks ||
-                                  ""
-                                }
+                                value={editForm.payment_description || editForm.remarks || ""}
                                 onChange={(e) =>
                                   setEditForm((f) => ({
                                     ...f,
@@ -2000,19 +2034,13 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
                       </span>
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <span className="font-bold text-white text-base">
-                        {fmt(totalDue)}
-                      </span>
+                      <span className="font-bold text-white text-base">{fmt(totalDue)}</span>
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <span className="font-bold text-orange-300 text-sm">
-                        {fmt(totalTds)}
-                      </span>
+                      <span className="font-bold text-orange-300 text-sm">{fmt(totalTds)}</span>
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <span className="font-bold text-orange-200 text-sm">
-                        {fmt(totalTransfer)}
-                      </span>
+                      <span className="font-bold text-orange-200 text-sm">{fmt(totalTransfer)}</span>
                     </td>
                     <td colSpan={6} />
                   </tr>
@@ -2033,28 +2061,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
               <RefreshCw size={13} /> Refresh
             </button>
             <button
-              onClick={() => {
-                setExporting(true);
-                try {
-                  exportToExcel(filtered);
-                } finally {
-                  setExporting(false);
-                }
-              }}
-              disabled={exporting || filtered.length === 0}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-2xl text-white text-sm font-bold transition-all disabled:opacity-50 shadow-lg"
-              style={{
-                background: "linear-gradient(135deg, #9a3412, #ea580c)",
-              }}
-            >
-              {exporting ? (
-                <RefreshCw size={13} className="animate-spin" />
-              ) : (
-                <Download size={13} />
-              )}{" "}
-              Download Excel
-            </button>
-            <button
               onClick={onClose}
               className="ml-auto px-6 py-2.5 rounded-2xl border-2 border-slate-200 text-slate-600 text-sm font-semibold hover:bg-slate-50 transition-colors"
             >
@@ -2064,7 +2070,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
         </motion.div>
       </motion.div>
 
-      {/* Bulk Upload Modal */}
       <BulkUploadModal
         open={bulkUploadOpen}
         onClose={() => setBulkUploadOpen(false)}
@@ -2076,7 +2081,6 @@ const ExpenseViewModal = ({ open, onClose, onSaved }) => {
         }}
       />
 
-      {/* Bulk Group Detail Modal */}
       <BulkGroupDetailModal
         open={bulkDetailOpen}
         onClose={() => setBulkDetailOpen(false)}
