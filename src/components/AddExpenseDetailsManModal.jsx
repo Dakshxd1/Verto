@@ -1043,9 +1043,10 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         name: it.name || "",
         designation: it.designation || "",
         department: matchedDept?.dept_name || it.department || "",
+        bankId: "", // force the user to pick the bank
       }));
     }
-  }, [intForm.empCode, employees, internalTeam]);
+  }, [intForm.empCode, employees, internalTeam, departments]);
 
   useEffect(() => {
     if (!isOpen) {
@@ -1167,19 +1168,20 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
     (parseFloat(intForm.paymentAmount) || 0) -
     (parseFloat(intForm.incomeTax) || 0);
 
-  const validateInternal = () => {
-    const e = {};
-    if (!intForm.entity) e.entity = "Required";
-    if (!intForm.department) e.department = "Required";
-    if (!intForm.empCode) e.empCode = "Required";
-    if (!intForm.name) e.name = "Required";
-    if (!intForm.paymentHeader) e.paymentHeader = "Required";
-    if (!intForm.paymentAmount || parseFloat(intForm.paymentAmount) <= 0)
-      e.paymentAmount = "Must be > 0";
-    if (!intForm.dateOfPay) e.dateOfPay = "Required";
-    setErrors(e);
-    return Object.keys(e).length === 0;
-  };
+    const validateInternal = () => {
+      const e = {};
+      if (!intForm.entity) e.entity = "Required";
+      if (!intForm.department) e.department = "Required";
+      if (!intForm.empCode) e.empCode = "Required";
+      if (!intForm.name) e.name = "Required";
+      if (!intForm.paymentHeader) e.paymentHeader = "Required";
+      if (!intForm.paymentAmount || parseFloat(intForm.paymentAmount) <= 0)
+        e.paymentAmount = "Must be > 0";
+      if (!intForm.dateOfPay) e.dateOfPay = "Required";
+      if (!intForm.bankId) e.bankId = "Bank is required";
+      setErrors(e);
+      return Object.keys(e).length === 0;
+    };
 
   const validateOS = () => {
     const e = {};
@@ -2166,43 +2168,31 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
       }
 
       {
-        const osNoBank = validRows.filter((r) => !r._bankId);
-        if (osNoBank.length > 0) {
-          const unknownNames = [...new Set(osNoBank.map((r) => String(r.bank_name || "").trim() || "(blank)"))];
-          const noBankTotal = osNoBank.reduce((s, r) => s + (parseFloat(r.amount_paid) || 0), 0);
-          setOsBulkLoading(false);
-          try {
-            await new Promise((resolve, reject) => {
-              setConfirmModal({
-                type: "nobank",
-                confirmLabel: "Upload Without Bank",
-                rows: [
-                  { label: "Rows without a bank", value: `${osNoBank.length} of ${validRows.length}`, color: "text-rose-600", highlight: true },
-                  { label: "Amount", value: `₹${noBankTotal.toLocaleString("en-IN")}`, color: "text-rose-600" },
-                  { divider: true },
-                  ...unknownNames.slice(0, 3).map((n) => ({ label: "Not recognised", value: n, color: "text-gray-800" })),
-                ],
-                note: `These payouts would be saved WITHOUT a bank: no bank debit is created and the bank balance will not change. Cancel and correct the Bank Name column in your file. Valid banks: ${banks
-                  .map((b) => b.bank_name)
-                  .join(", ")}.`,
-                onConfirm: () => {
-                  setConfirmModal(null);
-                  resolve(true);
-                },
-                onCancel: () => {
-                  setConfirmModal(null);
-                  reject("user_cancelled");
-                },
-              });
+        const withBank = [];
+        validRows.forEach((r) => {
+          if (r._bankId) withBank.push(r);
+          else
+            osSkippedDetails.push({
+              emp_code: r.invoice_number,
+              employee_name: r.payment_details || "",
+              rowNum: r._rowNum,
+              reason: r.bank_name
+                ? `Bank "${r.bank_name}" not found in bank master`
+                : "No bank in file",
+              payment_amount: parseFloat(r.amount_paid) || 0,
             });
-          } catch (e) {
-            if (e === "user_cancelled") {
-              setOsBulkLoading(false);
-              return;
-            }
-            throw e;
-          }
-          setOsBulkLoading(true);
+        });
+        validRows.splice(0, validRows.length, ...withBank);
+        if (validRows.length === 0) {
+          setOsBulkResult({
+            added: 0,
+            skipped: osSkippedDetails.length,
+            failed: 0,
+            skippedDetails: osSkippedDetails,
+            failedDetails: [],
+          });
+          setOsBulkLoading(false);
+          return;
         }
       }
 
@@ -3063,7 +3053,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
             )}
           </div>
           <div>
-            <FieldLabel>Bank / Account</FieldLabel>
+            <FieldLabel>Bank / Account *</FieldLabel>
             <Select
               value={intForm.bankId}
               onChange={(v) => setInt("bankId", v)}
@@ -3072,6 +3062,7 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
                 label: `${b.bank_name} — ${b.account_number}`,
               }))}
               placeholder="Select bank"
+              error={errors.bankId}
             />
           </div>
         </div>
@@ -3094,41 +3085,43 @@ const AddExpenseDetailsManModal = ({ isOpen, onClose, onSaved }) => {
         >
           ← Back
         </button>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={downloadTemplate}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 text-xs font-semibold hover:bg-blue-100 transition"
-          >
-            <Download size={13} />
-            Template
-          </button>
-          <label
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold cursor-pointer transition ${
-              bulkLoading
-                ? "bg-gray-200 text-gray-500 cursor-not-allowed"
-                : "bg-emerald-600 hover:bg-emerald-700 text-white"
-            }`}
-          >
-            {bulkLoading ? (
-              <>
-                <Loader2 size={13} className="animate-spin" /> Processing…
-              </>
-            ) : (
-              <>
-                <Upload size={13} /> Upload Excel
-              </>
-            )}
-            <input
-              ref={excelFileRef}
-              type="file"
-              accept=".xlsx,.xls"
-              onChange={handleExcelFileSelected}
-              disabled={bulkLoading}
-              className="hidden"
-            />
-          </label>
-        </div>
+        {withInvoice && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={downloadOsTemplate}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-purple-200 bg-purple-50 text-purple-700 text-xs font-semibold hover:bg-purple-100 transition"
+              >
+                <Download size={13} />
+                Template
+              </button>
+              <label
+                className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold cursor-pointer transition ${
+                  osBulkLoading
+                    ? "bg-gray-200 text-gray-500 cursor-not-allowed"
+                    : "bg-emerald-600 hover:bg-emerald-700 text-white"
+                }`}
+              >
+                {osBulkLoading ? (
+                  <>
+                    <Loader2 size={13} className="animate-spin" /> Processing…
+                  </>
+                ) : (
+                  <>
+                    <Upload size={13} /> Upload Excel
+                  </>
+                )}
+                <input
+                  ref={osExcelFileRef}
+                  type="file"
+                  accept=".xlsx,.xls"
+                  onChange={handleOsExcelFileSelected}
+                  disabled={osBulkLoading}
+                  className="hidden"
+                />
+              </label>
+            </div>
+          )}
         <button
           onClick={saveInternal}
           disabled={loading || saved || isIntern}

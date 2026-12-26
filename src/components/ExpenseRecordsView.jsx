@@ -53,7 +53,7 @@ const ExpenseRecordsView = ({ onClose }) => {
   const [confirmDeleteBatch, setConfirmDeleteBatch] = useState(null);
   const [confirmDeleteRow, setConfirmDeleteRow] = useState(null);
   const [toast, setToast] = useState(null);
-  const [slipLoading, setSlipLoading] = useState(null); // batchId or rowId being processed
+  const [slipLoading, setSlipLoading] = useState(null);
 
   // ── DATE RANGE ──
   const [range, setRange] = useState({ from: "", to: "" });
@@ -264,7 +264,7 @@ const ExpenseRecordsView = ({ onClose }) => {
   // =====================================================
   const handleDeleteBulkRow = async (rowId) => {
     setConfirmDeleteRow(null);
-    setDeletingBatchId(rowId); // reuse state as "deleting indicator" for the row
+    setDeletingBatchId(rowId);
     try {
       const { error } = await supabase.rpc("delete_employee_expense_complete", {
         p_payout_id: rowId,
@@ -273,11 +273,9 @@ const ExpenseRecordsView = ({ onClose }) => {
 
       const deleted = allBulkRows.find((r) => r.id === rowId);
 
-      // Remove from expanded rows and all bulk rows locally
       setExpandedRows((prev) => prev.filter((r) => r.id !== rowId));
       setAllBulkRows((prev) => prev.filter((r) => r.id !== rowId));
 
-      // Update folder count/totals live
       setBulkFolders((prev) =>
         prev.map((f) => {
           if (f.batchId !== deleted?.bulk_batch_id) return f;
@@ -505,18 +503,15 @@ const ExpenseRecordsView = ({ onClose }) => {
     return searchableText.includes(searchText);
   };
 
-  // Search employee records across every batch
   const filteredAllBulkRows = searchText
     ? allBulkRows.filter(matchesBulkSearch)
     : [];
 
-  // Get matching employees for an individual batch
   const getBatchSearchRows = (batchId) =>
     filteredAllBulkRows.filter(
       (row) => row.bulk_batch_id === batchId
     );
 
-  // Show every batch containing a matching employee
   const filteredBulkFolders = bulkFolders.filter((folder) => {
     if (!searchText) {
       return true;
@@ -532,7 +527,6 @@ const ExpenseRecordsView = ({ onClose }) => {
     );
   });
 
-  // Existing manual search
   const filteredSingleRecords = singleRecords.filter((r) => {
     const text = `
       ${r.emp_code}
@@ -550,33 +544,46 @@ const ExpenseRecordsView = ({ onClose }) => {
     return text.includes(searchText);
   });
 
-  // ── Export every bulk batch currently shown, only rows inside the date range ──
+  // ── Export every bulk batch currently shown, filtered by date range AND search ──
   const exportAllBulkFiltered = async () => {
     try {
-      const ids = new Set(filteredBulkFolders.map((f) => f.batchId));
-      if (!ids.size) {
-        alert("No batches to export");
+      if (searchText && !filteredAllBulkRows.length) {
+        alert("No matching records to export");
         return;
       }
-      const all = await fetchAllRows(() =>
-        applyRange(
-          supabase
-            .from("employee_expense_payouts")
-            .select("*")
-            .eq("entry_type", "bulk")
-            .not("bulk_batch_id", "is", null),
-          "date_of_pay",
-          range
-        )
-          .order("bulk_upload_date", { ascending: false })
-          .order("emp_code", { ascending: true })
-          .order("id")
-      );
-      const data = all.filter((r) => ids.has(r.bulk_batch_id));
+
+      // Search is active → export ONLY the matching rows (already date-filtered in state)
+      let data = searchText ? filteredAllBulkRows : null;
+
+      // No search → fetch all bulk rows in range for the visible folders
+      if (!data) {
+        const ids = new Set(filteredBulkFolders.map((f) => f.batchId));
+        if (!ids.size) {
+          alert("No batches to export");
+          return;
+        }
+        const all = await fetchAllRows(() =>
+          applyRange(
+            supabase
+              .from("employee_expense_payouts")
+              .select("*")
+              .eq("entry_type", "bulk")
+              .not("bulk_batch_id", "is", null),
+            "date_of_pay",
+            range
+          )
+            .order("bulk_upload_date", { ascending: false })
+            .order("emp_code", { ascending: true })
+            .order("id")
+        );
+        data = all.filter((r) => ids.has(r.bulk_batch_id));
+      }
+
       if (!data.length) {
         alert("No records to export in this date range");
         return;
       }
+
       const headers = [
         "Batch Code", "File Name", "Emp Code", "Employee Name", "Designation",
         "Pay Head", "Payment Amount", "Income Tax", "Net Payment", "Bank",
@@ -595,8 +602,13 @@ const ExpenseRecordsView = ({ onClose }) => {
       logExport({
         action: EXPORT_ACTIONS.EXCEL,
         category: "Expense",
-        description: `Downloaded Internal Bulk Excel (${data.length} rows)${rangeText(range)}`,
-        meta: { rows: data.length, from: range.from || null, to: range.to || null },
+        description: `Downloaded Internal Bulk Excel (${data.length} rows)${rangeText(range)}${searchText ? ` · search: "${searchText}"` : ""}`,
+        meta: {
+          rows: data.length,
+          from: range.from || null,
+          to: range.to || null,
+          search: searchText || null,
+        },
       });
     } catch (err) {
       alert("Export failed: " + err.message);
@@ -850,7 +862,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                       >
                         <div className="flex items-start justify-between">
                           <div className="flex items-start gap-4 flex-1 min-w-0">
-                            {/* Folder Icon */}
                             <div
                               className={`w-11 h-11 rounded-2xl flex items-center justify-center flex-shrink-0 ${
                                 expandedBatch === folder.batchId
@@ -918,7 +929,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                           {/* Action Buttons */}
                           <div className="flex items-center gap-2 flex-shrink-0 ml-4">
 
-                            {/* ── BULK SLIP DOWNLOAD (ZIP) ── */}
                             <button
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -942,7 +952,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                 : "Slips ZIP"}
                             </button>
 
-                            {/* ── EXCEL EXPORT ── */}
                             {canExport && (
                               <button
                                 onClick={(e) => {
@@ -956,7 +965,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                               </button>
                             )}
 
-                            {/* ── DELETE BATCH ── */}
                             {canDelete && (
                               <button
                                 onClick={(e) => {
@@ -983,7 +991,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                               </button>
                             )}
 
-                            {/* Expand chevron */}
                             <div className="text-slate-400">
                               {expandingId === folder.batchId ? (
                                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -996,7 +1003,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                           </div>
                         </div>
 
-                        {/* Confirm Delete */}
                         {confirmDeleteBatch === folder.batchId && (
                           <div
                             className="mt-3 p-3 bg-red-50 border border-red-200 rounded-xl flex items-center justify-between"
@@ -1031,25 +1037,16 @@ const ExpenseRecordsView = ({ onClose }) => {
                             <thead>
                               <tr className="bg-emerald-50/50 border-b border-emerald-100">
                                 {[
-                                  "Emp Code",
-                                  "Employee",
-                                  "Dept",
-                                  "Pay Head",
-                                  "Amount",
-                                  "Tax",
-                                  "Net",
-                                  "Description",
-                                  "Bank",
-                                  "Date",
-                                  "Remarks",
-                                  "Slip",
-                                  "Edit",
-                                  "Delete",
+                                  "Emp Code", "Employee", "Dept", "Pay Head",
+                                  "Amount", "Tax", "Net", "Description", "Bank",
+                                  "Date", "Remarks", "Slip", "Edit", "Delete",
                                 ].map((h) => (
                                   <th
                                     key={h}
                                     className={`px-3 py-2.5 text-[10px] font-medium text-emerald-800 uppercase tracking-wide whitespace-nowrap ${
-                                      h === "Slip" || h === "Edit" || h === "Delete" ? "text-center" : "text-left"
+                                      h === "Slip" || h === "Edit" || h === "Delete"
+                                        ? "text-center"
+                                        : "text-left"
                                     }`}
                                   >
                                     {h}
@@ -1099,7 +1096,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                   <td className="px-3 py-2.5 text-slate-500 text-[11px] whitespace-nowrap">
                                     {row.pay_head}
                                   </td>
-                                  {/* Amount — editable */}
                                   <td className="px-3 py-2.5">
                                     {editingId === row.id ? (
                                       <input
@@ -1114,7 +1110,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                     )}
                                   </td>
 
-                                  {/* Tax — editable */}
                                   <td className="px-3 py-2.5">
                                     {editingId === row.id ? (
                                       <input
@@ -1129,7 +1124,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                     )}
                                   </td>
 
-                                  {/* Net — always computed, read-only */}
                                   <td className="px-3 py-2.5 font-mono text-[11px] font-semibold text-emerald-700">
                                     {editingId === row.id
                                       ? `₹${(Number(editData.payment_amount || 0) - Number(editData.income_tax_deducted || 0)).toLocaleString("en-IN")}`
@@ -1137,7 +1131,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                     }
                                   </td>
 
-                                  {/* Description — editable */}
                                   <td className="px-3 py-2.5">
                                     {editingId === row.id ? (
                                       <input
@@ -1155,7 +1148,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                     {row.bank_name || "—"}
                                   </td>
 
-                                  {/* Date of Pay — editable */}
                                   <td className="px-3 py-2.5 text-slate-500 text-[11px] whitespace-nowrap">
                                     {editingId === row.id ? (
                                       <input
@@ -1167,7 +1159,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                     ) : fmtDate(row.date_of_pay)}
                                   </td>
 
-                                  {/* Remarks — editable */}
                                   <td className="px-3 py-2.5">
                                     {editingId === row.id ? (
                                       <input
@@ -1181,7 +1172,7 @@ const ExpenseRecordsView = ({ onClose }) => {
                                       </span>
                                     )}
                                   </td>
-                                  {/* ── Per-row slip button ── */}
+
                                   <td className="px-3 py-2.5 text-center">
                                     <button
                                       onClick={() => handleSingleSlip(row)}
@@ -1202,7 +1193,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                     </button>
                                   </td>
 
-                                  {/* ── Per-row EDIT ── */}
                                   <td className="px-3 py-2.5 text-center">
                                     {canEdit && (
                                       editingId === row.id ? (
@@ -1235,7 +1225,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                                     )}
                                   </td>
 
-                                  {/* ── Per-row DELETE with inline confirm ── */}
                                   <td className="px-3 py-2.5 text-center">
                                     {canDelete && (
                                       confirmDeleteRow === row.id ? (
@@ -1336,17 +1325,9 @@ const ExpenseRecordsView = ({ onClose }) => {
                     <thead>
                       <tr className="bg-[#f7f8fb] border-b border-slate-200">
                         {[
-                          "Emp Code",
-                          "Employee",
-                          "Department",
-                          "Pay Head",
-                          "Date",
-                          "Amount",
-                          "Tax",
-                          "Description",
-                          "Remarks",
-                          "Slip",
-                          "Actions",
+                          "Emp Code", "Employee", "Department", "Pay Head",
+                          "Date", "Amount", "Tax", "Description", "Remarks",
+                          "Slip", "Actions",
                         ].map((h) => (
                           <th
                             key={h}
@@ -1372,31 +1353,26 @@ const ExpenseRecordsView = ({ onClose }) => {
                               : ""
                           }`}
                         >
-                          {/* Emp Code */}
                           <td className="px-4 py-3">
                             <span className="font-mono text-[12px] font-medium bg-[#eef3fa] text-[#1e3a5f] px-2.5 py-1 rounded-md">
                               {row.emp_code}
                             </span>
                           </td>
 
-                          {/* Employee Name */}
                           <td className="px-4 py-3 font-medium text-[#0f172a] whitespace-nowrap">
                             {row.employee_name}
                           </td>
 
-                          {/* Department */}
                           <td className="px-4 py-3">
                             <span className="text-[11.5px] bg-slate-100 text-slate-500 px-2.5 py-1 rounded-md whitespace-nowrap">
                               {row.departments_master?.dept_name}
                             </span>
                           </td>
 
-                          {/* Pay Head */}
                           <td className="px-4 py-3 text-slate-500 text-[12.5px] whitespace-nowrap">
                             {row.pay_head}
                           </td>
 
-                          {/* Date of Pay — editable */}
                           <td className="px-4 py-3 text-slate-500 text-[11px] whitespace-nowrap">
                             {editingId === row.id ? (
                               <input
@@ -1408,7 +1384,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                             ) : fmtDate(row.date_of_pay)}
                           </td>
 
-                          {/* Amount — editable */}
                           <td className="px-4 py-3">
                             {editingId === row.id ? (
                               <input
@@ -1428,7 +1403,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                             )}
                           </td>
 
-                          {/* Tax — editable */}
                           <td className="px-4 py-3">
                             {editingId === row.id ? (
                               <input
@@ -1448,7 +1422,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                             )}
                           </td>
 
-                          {/* Description — editable */}
                           <td className="px-4 py-3">
                             {editingId === row.id ? (
                               <input
@@ -1468,7 +1441,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                             )}
                           </td>
 
-                          {/* Remarks — editable */}
                           <td className="px-4 py-3">
                             {editingId === row.id ? (
                               <input
@@ -1488,7 +1460,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                             )}
                           </td>
 
-                          {/* ── SINGLE SLIP BUTTON ── */}
                           <td className="px-4 py-3 text-center">
                             <button
                               onClick={() => handleSingleSlip(row)}
@@ -1509,7 +1480,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                             </button>
                           </td>
 
-                          {/* Actions */}
                           <td className="px-4 py-3">
                             <div className="flex items-center justify-center gap-2">
                               {editingId === row.id ? (
@@ -1564,7 +1534,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                   </table>
                 </div>
 
-                {/* Empty state */}
                 {!filteredSingleRecords.length && (
                   <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-400">
                     <div className="w-12 h-12 rounded-xl bg-white border border-slate-200 flex items-center justify-center">
@@ -1576,7 +1545,6 @@ const ExpenseRecordsView = ({ onClose }) => {
                   </div>
                 )}
 
-                {/* Footer */}
                 <div className="border-t border-slate-100 px-5 py-2.5 flex items-center justify-between">
                   <div className="text-xs text-slate-400">
                     Showing{" "}
